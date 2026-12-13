@@ -150,11 +150,15 @@ std::string toLowerHex(ArrayRef<uint8_t> Bytes) {
     return Out;
 }
 
+ArrayRef<uint8_t> bytesOf(StringRef S) {
+    return ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(S.data()), S.size());
+}
+
 std::string computeHmacSha256Hex(StringRef Key, StringRef Data) {
     constexpr size_t BlockSize = 64;
     uint8_t KeyBlock[BlockSize] = {0};
     if (Key.size() > BlockSize) {
-        auto KH = SHA256::hash(arrayRefFromStringRef(Key));
+        auto KH = SHA256::hash(bytesOf(Key));
         std::memcpy(KeyBlock, KH.data(), KH.size());
     } else {
         std::memcpy(KeyBlock, Key.data(), Key.size());
@@ -167,7 +171,7 @@ std::string computeHmacSha256Hex(StringRef Key, StringRef Data) {
     }
     SHA256 Inner;
     Inner.update(ArrayRef<uint8_t>(Ipad, BlockSize));
-    Inner.update(arrayRefFromStringRef(Data));
+    Inner.update(bytesOf(Data));
     auto InnerHash = Inner.final();
 
     SHA256 Outer;
@@ -217,7 +221,7 @@ bool computeFileSha256(StringRef Path, std::string &OutHex) {
     auto BufOrErr = MemoryBuffer::getFile(Path);
     if (!BufOrErr)
         return false;
-    auto Digest = SHA256::hash(arrayRefFromStringRef((*BufOrErr)->getBuffer()));
+    auto Digest = SHA256::hash(bytesOf((*BufOrErr)->getBuffer()));
     OutHex = toLowerHex(Digest);
     return true;
 }
