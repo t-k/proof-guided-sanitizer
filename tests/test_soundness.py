@@ -4,6 +4,7 @@ End-to-end soundness, fail-closed, allowlist, and PICT test suite for Proof-Guid
 """
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -701,6 +702,69 @@ def main() -> int:
                     f"unexpectedly failed (rc={res.returncode}):\n{out}"
                 )
         print(f"[PASS] all {len(rows)} PICT factor-combination rows executed and asserted")
+
+        # 5. PulseEquiv 2-stage certification of #ifdef C2PULSE optimized kernels (when pulse-equiv is available)
+        pequiv_root = Path(os.environ.get("PULSE_EQUIV_ROOT", os.path.expanduser("~/work/pulse-equiv")))
+        if (pequiv_root / "tools" / "pequiv-compare.py").exists():
+            simd_src = str(REPO / "examples" / "simd_kernels.c")
+            simd_no_eq = td_path / "simd_no_eq.cert.json"
+            r_no_eq = run([sys.executable, str(REPO / "tools" / "pgs_verify.py"), simd_src, "-o", str(simd_no_eq)])
+            assert r_no_eq.returncode == 0, r_no_eq.stderr
+            d_no_eq = json.loads(simd_no_eq.read_text(encoding="utf-8"))["files"][str(Path(simd_src).resolve())]["functions"]
+            assert all(d_no_eq[f]["status"] == "unverified" for f in ("bit_parity_u32", "is_ascii_block16", "buggy_c2pulse_parity")), d_no_eq
+
+            simd_eq = td_path / "simd_eq.cert.json"
+            r_eq = run([
+                sys.executable, str(REPO / "tools" / "pgs_verify.py"),
+                "--pulse-equiv", "--pulse-equiv-root", str(pequiv_root),
+                simd_src, "-o", str(simd_eq),
+            ])
+            assert r_eq.returncode == 0, r_eq.stderr
+            d_eq = json.loads(simd_eq.read_text(encoding="utf-8"))["files"][str(Path(simd_src).resolve())]["functions"]
+            assert d_eq["bit_parity_u32"]["status"] == "verified" and d_eq["bit_parity_u32"]["equiv_proved"] == "pulse-equiv-checked", d_eq
+            assert d_eq["is_ascii_block16"]["status"] == "verified" and d_eq["is_ascii_block16"]["equiv_proved"] == "pulse-equiv-checked", d_eq
+            assert d_eq["is_ascii_block16"]["regions"][0]["align"] >= 16, d_eq["is_ascii_block16"]
+            assert d_eq["buggy_c2pulse_parity"]["status"] == "unverified" and "NotEqual" in d_eq["buggy_c2pulse_parity"]["reason"], d_eq
+
+            simd_drv = td_path / "simd_drv.c"
+            simd_drv.write_text(
+                "#include <assert.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+                "extern uint32_t bit_parity_u32(uint32_t x);\n"
+                "extern uint32_t is_ascii_block16(const uint8_t *buf);\n"
+                "int main(int argc, char **argv) {\n"
+                "    if (argc < 2) return 2;\n"
+                "    if (strcmp(argv[1], \"ok\") == 0) {\n"
+                "        _Alignas(16) uint8_t buf[16] = {'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p'};\n"
+                "        assert(bit_parity_u32(0x12345678u) == 1u);\n"
+                "        assert(is_ascii_block16(buf) == 1u);\n"
+                "        buf[15] = 0x80u;\n"
+                "        assert(is_ascii_block16(buf) == 0u);\n"
+                "        return 0;\n"
+                "    }\n"
+                "    if (strcmp(argv[1], \"oob\") == 0) {\n"
+                "        uint8_t *p = malloc(15);\n"
+                "        memset(p, 'a', 15);\n"
+                "        uint32_t r = is_ascii_block16(p);\n"
+                "        free(p);\n"
+                "        return (int)r;\n"
+                "    }\n"
+                "    return 2;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            simd_bin = str(td_path / "simd_app")
+            simd_stats = td_path / "simd_stats.json"
+            r_sb = run([
+                PGS_CC, f"--pgs-cert={simd_eq}", f"--pgs-stats={simd_stats}", "--pgs-strict",
+                "-O3", "-Wall", "-Wextra", "-Werror", simd_src, str(simd_drv), "-o", simd_bin,
+            ])
+            assert r_sb.returncode == 0, f"simd_kernels build failed:\n{r_sb.stderr}"
+            st = json.loads(simd_stats.read_text(encoding="utf-8"))
+            assert st["asan_elided_functions"] == 2, st
+            assert run([simd_bin, "ok"]).returncode == 0
+            r_soob = run([simd_bin, "oob"])
+            assert r_soob.returncode != 0 and ("region-poisoned" in r_soob.stderr or "misaligned-pointer" in r_soob.stderr), r_soob.stderr
+            print("[PASS] PulseEquiv 2-stage certification of #ifdef C2PULSE kernels (verified + buggy rejected + OOB caught)")
 
     print("\nALL SOUNDNESS & PICT TESTS PASSED!")
     return 0

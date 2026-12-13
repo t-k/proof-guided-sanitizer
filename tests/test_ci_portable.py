@@ -682,6 +682,78 @@ def main() -> int:
 
         print(f"[PASS] -Wall -Wextra -Werror PICT matrix ({len(pict_rows)} cases), linker flags, #warning, schema v2 rejection, and U+2028/U+2029 checks verified")
 
+        # 9. --pgs-auto-verify on TUs calling #ifndef C2PULSE helpers (must fail-closed, not crash)
+        c2p_dir = td_path / "ifndef_c2pulse"
+        c2p_dir.mkdir()
+        (c2p_dir / "helpers.h").write_text(
+            "#ifndef C2PULSE\n"
+            "static inline int runtime_only_helper(int x) { return x + 10; }\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        c2p_c = c2p_dir / "caller.c"
+        c2p_c.write_text(
+            '#include "helpers.h"\n'
+            "#include <stdint.h>\n"
+            "int call_helper(int x) { return runtime_only_helper(x); }\n"
+            "int32_t unverified_ovf(int32_t a, int32_t b) { return a + b; }\n",
+            encoding="utf-8",
+        )
+        c2p_main = c2p_dir / "main.c"
+        c2p_main.write_text(
+            "#include <limits.h>\n#include <stdint.h>\n"
+            "extern int call_helper(int x);\n"
+            "extern int32_t unverified_ovf(int32_t a, int32_t b);\n"
+            "int main(int argc, char **argv) {\n"
+            "    (void)argv;\n"
+            "    if (argc > 1) { volatile int32_t a = INT32_MAX, b = 1; return unverified_ovf(a, b); }\n"
+            "    return call_helper(5) == 15 ? 0 : 1;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        c2p_o = c2p_dir / "caller.o"
+        r_c2p_o = run([
+            PGS_CC, "--pgs-auto-verify", "-std=c11", "-O1", "-g",
+            "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+            f"-I{c2p_dir}", "-c", str(c2p_c), "-o", str(c2p_o),
+        ])
+        assert r_c2p_o.returncode == 0 and c2p_o.exists(), (
+            f"--pgs-auto-verify on #ifndef C2PULSE caller failed:\n{r_c2p_o.stderr}"
+        )
+        c2p_bin = str(c2p_dir / "c2p_app")
+        r_c2p_bin = run([
+            PGS_CC, "--pgs-auto-verify", "-std=c11", "-O1",
+            "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            f"-I{c2p_dir}", str(c2p_c), str(c2p_main), "-o", c2p_bin,
+        ])
+        assert r_c2p_bin.returncode == 0, f"--pgs-auto-verify link failed:\n{r_c2p_bin.stderr}"
+        assert run([c2p_bin]).returncode == 0
+        r_c2p_ub = run([c2p_bin, "ovf"])
+        assert r_c2p_ub.returncode != 0 and "signed integer overflow" in (r_c2p_ub.stderr + r_c2p_ub.stdout)
+
+        # Real syntax error (broken even without -DC2PULSE) must still fail
+        broken_c = c2p_dir / "broken.c"
+        broken_c.write_text("int broken(void) { return undeclared_xyz(); }\n", encoding="utf-8")
+        r_broken = run([PGS_CC, "--pgs-auto-verify", "-c", str(broken_c), "-o", str(c2p_dir / "broken.o")])
+        assert r_broken.returncode != 0, "Expected broken C syntax to fail under --pgs-auto-verify"
+        print("[PASS] --pgs-auto-verify fail-closed on #ifndef C2PULSE callers + real syntax error rejection verified")
+
+        # 10. -x c must not leak into .i compilation or temporary .o link step
+        r_xc_link = run([
+            PGS_CC, f"--pgs-cert={cert_path}", "--pgs-strict",
+            "-O2", "-Wall", "-Wextra", "-Werror",
+            "-x", "c", str(kern_c), str(drv_c), "-o", str(td_path / "xc_app"),
+        ])
+        assert r_xc_link.returncode == 0, f"-x c compile+link failed:\n{r_xc_link.stderr}"
+        assert run([str(td_path / "xc_app"), "ok"]).returncode == 0
+        r_xc_obj = run([
+            PGS_CC, f"--pgs-cert={cert_path}", "--pgs-strict",
+            "-O2", "-Wall", "-Wextra", "-Werror",
+            "-x", "c", "-c", str(kern_c), "-o", str(td_path / "xc_kern.o"),
+        ])
+        assert r_xc_obj.returncode == 0, f"-x c compile-only failed:\n{r_xc_obj.stderr}"
+        print("[PASS] -x c stripped cleanly from .i compilation and link steps")
+
     print("\nALL PORTABLE CI TESTS PASSED!")
     return 0
 

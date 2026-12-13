@@ -27,6 +27,7 @@ from pgs_cli import (  # noqa: E402
     compute_tu_sha256,
     extract_warning_flags,
     split_clang_flags,
+    strip_lang_flags,
     strip_link_only_flags,
     strip_pp_only_flags,
 )
@@ -404,7 +405,7 @@ def main() -> int:
             if rc != 0:
                 sys.stderr.write(err)
                 return rc
-            compile_i_args = strip_pp_only_flags(clang_no_dep)
+            compile_i_args = strip_lang_flags(strip_pp_only_flags(clang_no_dep), all_lang=True)
             replaced_args = [
                 str(snap_i) if a == c_sources[0] else a for a in compile_i_args
             ]
@@ -445,7 +446,7 @@ def main() -> int:
                 idx_a += 1
             non_source_flags = strip_link_only_flags(raw_non_source)
 
-            non_source_i_flags = strip_pp_only_flags(non_source_flags)
+            non_source_i_flags = strip_lang_flags(strip_pp_only_flags(non_source_flags), all_lang=True)
             obj_map: Dict[str, str] = {}
             per_tu_stats: List[Path] = []
             for idx, src in enumerate(c_sources):
@@ -508,7 +509,12 @@ def main() -> int:
                 aggregate_stats(per_tu_stats, pgs_stats)
 
             # Link step (use clang++ when linking C++ objects!)
-            link_base = clang_no_dep if cxx_sources else strip_pp_only_flags(clang_no_dep, keep_framework=True)
+            if cxx_sources:
+                link_base = strip_lang_flags(clang_no_dep, all_lang=False)
+            else:
+                link_base = strip_lang_flags(
+                    strip_pp_only_flags(clang_no_dep, keep_framework=True), all_lang=True
+                )
             link_args: List[str] = []
             idx_l = 0
             while idx_l < len(link_base):
@@ -517,7 +523,13 @@ def main() -> int:
                     link_args.extend([a, link_base[idx_l + 1]])
                     idx_l += 2
                     continue
-                link_args.append(obj_map.get(a, a))
+                if a in obj_map:
+                    if cxx_sources:
+                        link_args.extend(["-x", "none", obj_map[a]])
+                    else:
+                        link_args.append(obj_map[a])
+                else:
+                    link_args.append(a)
                 idx_l += 1
             lcmd = [compiler_bin]
             if sdk:
@@ -563,7 +575,20 @@ def main() -> int:
                 if cres.returncode != 0:
                     return cres.returncode
                 obj_map[src] = str(obj_out)
-            link_args = [obj_map.get(a, a) for a in clang_args]
+            fb_link_base = strip_lang_flags(clang_args, all_lang=False)
+            link_args = []
+            idx_fl = 0
+            while idx_fl < len(fb_link_base):
+                a = fb_link_base[idx_fl]
+                if a in ALL_VALUE_FLAGS and idx_fl + 1 < len(fb_link_base):
+                    link_args.extend([a, fb_link_base[idx_fl + 1]])
+                    idx_fl += 2
+                    continue
+                if a in obj_map:
+                    link_args.extend(["-x", "none", obj_map[a]])
+                else:
+                    link_args.append(a)
+                idx_fl += 1
             lcmd = [LLVM_CLANGXX] + (["-isysroot", sdk] if sdk else []) + base_san_flags + link_args
             if rt_ok:
                 lcmd.append(RT_LIB)

@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-13
+
+### Added
+- **`targeted-fuzzing` (`libtf_fuzzer` / `tf-cc`) integration**:
+  - Added `make bench-fuzz-tf` (seeded 1M-run comparison between standard ASan+UBSan and PGS with `libtf_fuzzer`: 1.39M vs 869k exec/s, **1.61x speedup**), `make test-fuzz-tf` (deterministic boundary OOB crash check), and `make fuzz-rt` (`benchmarks/fuzz_rt_math.c` fuzzing `runtime/pgs_rt.c` boundary arithmetic at ~1.7M–2.1M exec/s).
+- **`pulse-equiv` (F*-verified LRAT checker) integration**:
+  - Extracted production `pgs_validate_2regions_disjoint_math` in `runtime/pgs_rt.c` and added `verification/pequiv.json` + `verification/rt_equiv_harness.c` (`make equiv-rt`) proving observational equivalence (status, `failed_region`, and byte lengths) on both `arm64` and `x86_64` plus mutation detection against `runtime/pgs_rt.c`.
+  - Added `pgs-verify --pulse-equiv` (with `examples/simd_kernels.c`) for 2-stage certification of `#ifdef C2PULSE` optimized kernels (Stage 1: PAL+F* safety on scalar reference; Stage 2: `pequiv-compare.py --mode checked` LRAT equivalence against the exact preprocessed shipped TU, enforcing required alignment, keeping all UBSan checks, and requiring `-O2+` in `PgsPass`).
+
+### Fixed
+- **`pgs-cc --pgs-auto-verify` on TUs calling `#ifndef C2PULSE` helpers**: `pgs-verify` now falls back fail-closed to an empty unverified v3 certificate (preserving 100% standard ASan+UBSan) when `-DC2PULSE` AST parsing fails on a valid C translation unit, while still failing on genuine C syntax errors.
+- **`pgs-cc` `-x c` leak into `.i` compilation and link steps**: `strip_lang_flags` now removes `-x c`/`-xc` from `.i` compilation and rewritten temporary `.o` link steps (inserting `-x none` before rewritten `.o` inputs in mixed C/C++ builds) so temporary `.o` objects are never misparsed as C source.
+
 ## [0.2.0] - 2026-12-13
 
 ### Changed

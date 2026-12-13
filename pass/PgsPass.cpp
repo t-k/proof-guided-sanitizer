@@ -113,6 +113,7 @@ struct MemberRegionCheck {
 struct FuncCert {
     std::string Name;
     bool Verified = false;
+    bool RequiresOpt2 = false;
     unsigned ParamCount = 0;
     StringSet<> ProvenClasses;
     std::vector<RegionCheck> Regions;
@@ -405,6 +406,11 @@ bool parseFuncCert(StringRef Name, const json::Object &Obj, FuncCert &Out) {
             return false;
         }
         Out.ScalarPreconds.push_back(std::move(SP));
+    }
+
+    if (auto Eq = Obj.getString("equiv_proved")) {
+        if (!Eq->empty())
+            Out.RequiresOpt2 = true;
     }
 
     Out.Verified = true;
@@ -1110,7 +1116,12 @@ void writeStatsJson(StringRef Path, StringRef SourcePath, const PgsStats &S) {
 
 class ProofGuidedSanitizerPass
     : public PassInfoMixin<ProofGuidedSanitizerPass> {
+    OptimizationLevel OptLevel;
+
 public:
+    explicit ProofGuidedSanitizerPass(OptimizationLevel Level = OptimizationLevel::O2)
+        : OptLevel(Level) {}
+
     PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
         bool StrictMode = PgsStrict;
         if (!StrictMode) {
@@ -1205,6 +1216,10 @@ public:
                 continue;
             }
             const FuncCert &FC = It->second;
+            if (FC.RequiresOpt2 && OptLevel.getSpeedupLevel() < 2) {
+                Stats.UnverifiedFunctions++;
+                continue;
+            }
             if (!validateWrapperInputs(F, FC)) {
                 errs() << "PGS warning: certificate validation failed for " << F.getName()
                        << " (fail-closed)\n";
@@ -1287,8 +1302,8 @@ llvmGetPassPluginInfo() {
         "0.2.0",
         [](PassBuilder &PB) {
             PB.registerPipelineStartEPCallback(
-                [](ModulePassManager &MPM, OptimizationLevel) {
-                    MPM.addPass(ProofGuidedSanitizerPass());
+                [](ModulePassManager &MPM, OptimizationLevel Level) {
+                    MPM.addPass(ProofGuidedSanitizerPass(Level));
                 });
             PB.registerPipelineParsingCallback(
                 [](StringRef Name, ModulePassManager &MPM,

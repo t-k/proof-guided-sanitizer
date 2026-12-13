@@ -195,6 +195,40 @@ def strip_pp_only_flags(args: List[str], *, keep_framework: bool = False) -> Lis
     return out
 
 
+def strip_lang_flags(args: List[str], *, all_lang: bool = False) -> List[str]:
+    """
+    Remove `-x <lang>` / `-x<lang>` language-override flags so already-preprocessed `.i`
+    snapshots or rewritten temporary `.o` objects are not misparsed as raw C source.
+    When `all_lang` is False, removes only `-x c` / `-xc` (preserving e.g. `-x c++`).
+    """
+    out: List[str] = []
+    i = 0
+    n = len(args)
+    non_x_value_flags = tuple(f for f in ALL_VALUE_FLAGS if f != "-x")
+    while i < n:
+        a = args[i]
+        if a in non_x_value_flags and i + 1 < n:
+            out.extend([a, args[i + 1]])
+            i += 2
+            continue
+        if a == "-x" and i + 1 < n:
+            lang = args[i + 1]
+            if all_lang or lang == "c":
+                i += 2
+                continue
+            out.extend([a, lang])
+            i += 2
+            continue
+        if a.startswith("-x") and len(a) > 2:
+            lang = a[2:]
+            if all_lang or lang == "c":
+                i += 1
+                continue
+        out.append(a)
+        i += 1
+    return out
+
+
 def strip_link_only_flags(args: List[str]) -> List[str]:
     """
     Remove linker-only flags (and their separate operands) plus object/archive inputs

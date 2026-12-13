@@ -44,6 +44,9 @@ FSTAR_BIN = os.environ.get("PGS_FSTAR", shutil.which("fstar.exe") or "fstar.exe"
 PAL_ROOT = os.environ.get(
     "PAL_ROOT", os.path.expanduser("~/.local/share/toolchains/pal")
 )
+PULSE_EQUIV_ROOT = os.environ.get(
+    "PULSE_EQUIV_ROOT", os.path.expanduser("~/work/pulse-equiv")
+)
 
 STD_INT_LIMITS: Dict[str, int] = {
     "INT8_MIN": -128,
@@ -567,17 +570,23 @@ def check_c2pulse_divergence(fn_text: str) -> bool:
     return False
 
 
-def run_clang_ast(src_path: Path, extra_flags: List[str]) -> Dict[str, Any]:
+def run_clang_ast(
+    src_path: Path, extra_flags: List[str], with_c2pulse: bool = True
+) -> Dict[str, Any]:
     sdk = get_macos_sdk()
     cmd = [LLVM_CLANG]
     if sdk:
         cmd += ["-isysroot", sdk]
+    pal_inc = [f"-I{PAL_ROOT}/examples"] if Path(PAL_ROOT, "examples").exists() else []
     cmd += [
         "-fsyntax-only",
         "-Xclang",
         "-ast-dump=json",
-        "-DC2PULSE",
-        f"-I{PAL_ROOT}/examples",
+    ]
+    if with_c2pulse:
+        cmd.append("-DC2PULSE")
+    cmd += [
+        *pal_inc,
         *extra_flags,
         str(src_path),
     ]
@@ -737,12 +746,102 @@ def run_pal_and_fstar(
     return True, "verified"
 
 
+def run_pulse_equiv_check(
+    pp_build_text: str,
+    pp_verify_stripped: str,
+    fn_name: str,
+    extra_flags: List[str],
+    target_triple: str,
+    regions: List[Dict[str, Any]],
+    member_regions: List[Dict[str, Any]],
+    pulse_equiv_root: str,
+) -> Tuple[bool, str, Optional[int]]:
+    """
+    Verify observational equivalence between the exact preprocessed shipped TU (`pp_build_text`,
+    the same snapshot bound by `tu_sha256`) and the PAL-verified reference (`pp_verify_stripped`)
+    using PulseEquiv's F*-verified LRAT checker.
+    Returns (ok, detail, required_buffer_alignment_or_None). Fail-closed on any unsupported shape.
+    """
+    pequiv_script = Path(pulse_equiv_root) / "tools" / "pequiv-compare.py"
+    if not pequiv_script.exists():
+        return False, f"pulse_equiv_not_found:{pequiv_script}", None
+
+    if member_regions:
+        return False, "pulse_equiv_unsupported_member_regions", None
+
+    if len(regions) == 0:
+        contract_bytes = 0
+    elif len(regions) == 1:
+        r0 = regions[0]
+        if r0.get("is_write") or r0.get("len_kind") != "const" or int(r0.get("len_const", 0)) <= 0:
+            return False, "pulse_equiv_unsupported_region_contract", None
+        contract_bytes = int(r0["len_const"]) * int(r0["elem_size"])
+    else:
+        return False, "pulse_equiv_unsupported_multi_region", None
+
+    for fl in extra_flags:
+        if fl.startswith(ABI_FLAG_PREFIXES):
+            return False, f"pulse_equiv_unsupported_abi_flag:{fl}", None
+
+    with tempfile.TemporaryDirectory(prefix="pgs_pequiv_") as td:
+        side_a_c = Path(td) / "side_a_shipped.c"
+        side_b_c = Path(td) / "side_b_c2pulse.c"
+        side_a_c.write_text(pp_build_text, encoding="utf-8")
+        side_b_c.write_text(pp_verify_stripped, encoding="utf-8")
+        cmd = [
+            sys.executable,
+            str(pequiv_script),
+            "--mode",
+            "checked",
+            "--json",
+            "--a",
+            str(side_a_c),
+            fn_name,
+            "--b",
+            str(side_b_c),
+            fn_name,
+            "--target",
+            target_triple,
+            "--bytes",
+            str(contract_bytes),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+
+    try:
+        payload = json.loads(res.stdout)
+    except Exception:
+        return False, f"pulse_equiv_invalid_output:rc={res.returncode}", None
+
+    if not isinstance(payload, dict):
+        return False, "pulse_equiv_non_object_output", None
+
+    verdict = payload.get("verdict")
+    proof_checked = payload.get("proof_checked") is True
+    if res.returncode == 0 and verdict == "Equal (checked)" and proof_checked:
+        contract = payload.get("contract")
+        if not isinstance(contract, dict):
+            return False, "pulse_equiv_missing_contract", None
+        cb = contract.get("bytes")
+        if type(cb) is not int or cb != contract_bytes:
+            return False, "pulse_equiv_contract_bytes_mismatch", None
+        req_align: Optional[int] = None
+        if contract_bytes > 0:
+            ca = contract.get("alignment")
+            if type(ca) is not int or ca <= 0 or (ca & (ca - 1)) != 0:
+                return False, "pulse_equiv_missing_or_invalid_alignment", None
+            req_align = ca
+        return True, "pulse-equiv-checked", req_align
+    return False, f"pulse_equiv_rejected:{verdict if isinstance(verdict, str) and verdict else f'rc={res.returncode}'}", None
+
+
 def verify_file(
     src_path: Path,
     extra_flags: List[str],
     cache_root: Path,
     verbose: bool,
     use_cache: bool = True,
+    use_pulse_equiv: bool = False,
+    pulse_equiv_root: str = PULSE_EQUIV_ROOT,
 ) -> Dict[str, Any]:
     real_path = src_path.resolve()
     src_bytes = real_path.read_bytes()
@@ -751,18 +850,40 @@ def verify_file(
     abi_flags = extract_abi_flags(extra_flags)
     tool_fp = get_tool_fingerprint()
 
-    # Preprocess WITHOUT C2PULSE (exact compiled TU) and WITH C2PULSE (verified TU)
+    # Preprocess WITHOUT C2PULSE (exact compiled TU) first
     pp_build_bytes = preprocess_tu_bytes(real_path, extra_flags, with_c2pulse=False)
-    pp_verify_bytes = preprocess_tu_bytes(real_path, extra_flags, with_c2pulse=True)
     tu_sha = compute_tu_sha256(target_triple, abi_flags, pp_build_bytes)
     pp_build = strip_linemarkers_for_analysis(pp_build_bytes.decode("utf-8", errors="replace"))
+    pp_build_structs = extract_pp_struct_defs(pp_build)
+
+    # Preprocess & AST-dump WITH -DC2PULSE. If a TU calls #ifndef C2PULSE helpers and fails to
+    # parse under -DC2PULSE while parsing cleanly without -DC2PULSE, fail-closed with an
+    # unverified certificate instead of crashing --pgs-auto-verify builds.
+    try:
+        pp_verify_bytes = preprocess_tu_bytes(real_path, extra_flags, with_c2pulse=True)
+        ast = run_clang_ast(real_path, extra_flags, with_c2pulse=True)
+    except RuntimeError:
+        # Confirm the TU is valid C without -DC2PULSE; if not, propagate the real syntax error.
+        run_clang_ast(real_path, extra_flags, with_c2pulse=False)
+        if verbose:
+            print(
+                f"  [UNVERIFIED-TU] {real_path}: -DC2PULSE AST parse failed "
+                f"(#ifndef C2PULSE helpers); emitting fail-closed unverified certificate",
+                file=sys.stderr,
+            )
+        return {
+            "sha256": src_sha,
+            "tu_sha256": tu_sha,
+            "functions": {},
+        }
+
+    pp_verify_sha = hashlib.sha256(pp_verify_bytes).hexdigest()
+    pal_cache_tu_key = f"{tu_sha}:{pp_verify_sha}"
     pp_verify = strip_pal_from_preprocessed(
         strip_linemarkers_for_analysis(pp_verify_bytes.decode("utf-8", errors="replace"))
     )
-    pp_build_structs = extract_pp_struct_defs(pp_build)
     pp_verify_structs = extract_pp_struct_defs(pp_verify)
 
-    ast = run_clang_ast(real_path, extra_flags)
     record_layouts = dump_record_layouts(real_path, extra_flags)
 
     # Collect all defined function names and check for separate forward declarations with AnnotateAttr
@@ -796,6 +917,7 @@ def verify_file(
     # First pass: analyze every FunctionDecl defined in this file
     candidates: Dict[str, Dict[str, Any]] = {}
     results: Dict[str, Dict[str, Any]] = {}
+    needs_pulse_equiv: Set[str] = set()
 
     current_file = str(real_path)
     for decl in ast.get("inner", []):
@@ -835,23 +957,24 @@ def verify_file(
             mark_unverified("contains_pal_admit_or_ignore")
             continue
 
-        if check_c2pulse_divergence(fn_text):
-            mark_unverified("c2pulse_preprocessor_divergence")
-            continue
-
-        # Whole-TU preprocessed equivalence check (catches file-scope & header #ifdef C2PULSE macros!)
-        if (
+        c2p_div = check_c2pulse_divergence(fn_text)
+        body_mismatch = (
             fn_name not in pp_build_bodies
             or fn_name not in pp_verify_bodies
             or pp_build_bodies[fn_name] != pp_verify_bodies[fn_name]
-        ):
-            mark_unverified("c2pulse_preprocessed_body_mismatch")
-            continue
+        )
+        if c2p_div or body_mismatch:
+            if not use_pulse_equiv:
+                mark_unverified(
+                    "c2pulse_preprocessor_divergence" if c2p_div else "c2pulse_preprocessed_body_mismatch"
+                )
+                continue
+            needs_pulse_equiv.add(fn_name)
 
         if (
             re.search(r"\b__builtin_(?:LINE|FILE|COLUMN)\b", body_text)
-            or re.search(r"\b__builtin_(?:LINE|FILE|COLUMN)\b", pp_build_bodies[fn_name])
-            or re.search(r"\b__builtin_(?:LINE|FILE|COLUMN)\b", pp_verify_bodies[fn_name])
+            or (fn_name in pp_build_bodies and re.search(r"\b__builtin_(?:LINE|FILE|COLUMN)\b", pp_build_bodies[fn_name]))
+            or (fn_name in pp_verify_bodies and re.search(r"\b__builtin_(?:LINE|FILE|COLUMN)\b", pp_verify_bodies[fn_name]))
         ):
             mark_unverified("source_location_builtin")
             continue
@@ -1225,8 +1348,24 @@ def verify_file(
                     if callee in candidates and callee not in closure:
                         stack.append(callee)
 
+        # Fail-closed if a caller transitively calls any C2PULSE-divergent callee (prevents
+        # bypassing PulseEquiv rejection or extra alignment preconditions via internal direct calls).
+        divergent_callees = [c for c in closure if c != fn_name and c in needs_pulse_equiv]
+        if divergent_callees:
+            reason = f"calls_c2pulse_divergent_callee:{','.join(sorted(divergent_callees))}"
+            results[fn_name] = {"status": "unverified", "reason": reason}
+            if verbose:
+                print(f"  [UNVERIFIED] {fn_name}: {reason}", file=sys.stderr)
+            continue
+        if fn_name in needs_pulse_equiv and len(closure) > 1:
+            reason = "pulse_equiv_unsupported_callees"
+            results[fn_name] = {"status": "unverified", "reason": reason}
+            if verbose:
+                print(f"  [UNVERIFIED] {fn_name}: {reason}", file=sys.stderr)
+            continue
+
         ok, detail = run_pal_and_fstar(
-            real_path, sorted(closure), extra_flags, cache_root, tu_sha, tool_fp, use_cache=use_cache
+            real_path, sorted(closure), extra_flags, cache_root, pal_cache_tu_key, tool_fp, use_cache=use_cache
         )
         if not ok:
             results[fn_name] = {"status": "unverified", "reason": detail}
@@ -1234,28 +1373,72 @@ def verify_file(
                 print(f"  [UNVERIFIED] {fn_name}: {detail}", file=sys.stderr)
             continue
 
-        proven_classes = [
-            "memory_safety",
-            "arithmetic_ub",
-            "bounds_ub",
-            "null_alignment_ub",
-            "pointer_overflow_ub",
-            "unreachable_ub",
-        ]
-        results[fn_name] = {
+        # Re-hash C2PULSE snapshot after PAL+F* to reject any TOCTOU drift between PAL and PulseEquiv.
+        if fn_name in needs_pulse_equiv:
+            try:
+                post_verify_sha = hashlib.sha256(
+                    preprocess_tu_bytes(real_path, extra_flags, with_c2pulse=True)
+                ).hexdigest()
+            except RuntimeError:
+                post_verify_sha = ""
+            if post_verify_sha != pp_verify_sha:
+                results[fn_name] = {"status": "unverified", "reason": "c2pulse_toctou_drift"}
+                if verbose:
+                    print(f"  [UNVERIFIED] {fn_name}: c2pulse_toctou_drift", file=sys.stderr)
+                continue
+
+        equiv_detail: Optional[str] = None
+        verified_regions = [dict(r) for r in meta["regions"]]
+        if fn_name in needs_pulse_equiv:
+            eq_ok, eq_msg, req_align = run_pulse_equiv_check(
+                pp_build,
+                pp_verify,
+                fn_name,
+                extra_flags,
+                target_triple,
+                verified_regions,
+                meta["member_regions"],
+                pulse_equiv_root,
+            )
+            if not eq_ok:
+                results[fn_name] = {"status": "unverified", "reason": eq_msg}
+                if verbose:
+                    print(f"  [UNVERIFIED] {fn_name}: {eq_msg}", file=sys.stderr)
+                continue
+            equiv_detail = eq_msg
+            if req_align is not None and len(verified_regions) == 1:
+                verified_regions[0]["align"] = max(int(verified_regions[0]["align"]), req_align)
+
+        if equiv_detail:
+            # PulseEquiv proves post-O2 IR equivalence; keep all UBSan checks so pre-O2 C UB
+            # (e.g. signed integer overflow optimized away at -O2) remains caught at runtime.
+            proven_classes = ["memory_safety"]
+        else:
+            proven_classes = [
+                "memory_safety",
+                "arithmetic_ub",
+                "bounds_ub",
+                "null_alignment_ub",
+                "pointer_overflow_ub",
+                "unreachable_ub",
+            ]
+        fn_entry: Dict[str, Any] = {
             "status": "verified",
             "param_count": meta["param_count"],
             "proven_classes": proven_classes,
-            "regions": meta["regions"],
+            "regions": verified_regions,
             "member_regions": meta["member_regions"],
             "disjoint_pairs": meta["disjoint_pairs"],
             "scalar_preconds": meta["scalar_preconds"],
-            "verification_detail": detail,
+            "verification_detail": f"{detail}+{equiv_detail}" if equiv_detail else detail,
         }
+        if equiv_detail:
+            fn_entry["equiv_proved"] = equiv_detail
+        results[fn_name] = fn_entry
         if verbose:
             print(
-                f"  [VERIFIED]   {fn_name} ({detail}): "
-                f"{len(meta['regions'])} regions, "
+                f"  [VERIFIED]   {fn_name} ({fn_entry['verification_detail']}): "
+                f"{len(verified_regions)} regions, "
                 f"{len(meta['disjoint_pairs'])} disjoint pairs, "
                 f"{len(meta['scalar_preconds'])} scalar preconds",
                 file=sys.stderr,
@@ -1280,6 +1463,16 @@ def main() -> int:
         "--key-file",
         default=os.environ.get("PGS_KEY_FILE", ""),
         help="Optional HMAC-SHA256 key file to sign <out>.sig",
+    )
+    ap.add_argument(
+        "--pulse-equiv",
+        action="store_true",
+        help="Allow 2-stage certification of #ifdef C2PULSE optimized kernels via PulseEquiv (checked LRAT mode)",
+    )
+    ap.add_argument(
+        "--pulse-equiv-root",
+        default=PULSE_EQUIV_ROOT,
+        help="Path to pulse-equiv checkout (default: $PULSE_EQUIV_ROOT or ~/work/pulse-equiv)",
     )
     ap.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
     args, remainder = ap.parse_known_args()
@@ -1325,7 +1518,15 @@ def main() -> int:
         p = Path(f).resolve()
         if args.verbose:
             print(f"[pgs-verify] analyzing {p}", file=sys.stderr)
-        cert["files"][str(p)] = verify_file(p, extra_flags, cache_root, args.verbose, use_cache=use_cache)
+        cert["files"][str(p)] = verify_file(
+            p,
+            extra_flags,
+            cache_root,
+            args.verbose,
+            use_cache=use_cache,
+            use_pulse_equiv=args.pulse_equiv,
+            pulse_equiv_root=args.pulse_equiv_root,
+        )
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

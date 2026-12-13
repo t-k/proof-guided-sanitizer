@@ -38,12 +38,14 @@ Unverified C/C++ code and FFI boundaries keep **100% standard ASan + UBSan prote
 | `bounded_sum_u16` (65,535 × 4,000) | 7.921 ms | 126.824 ms | **8.361 ms** | **15.17x** | 1.06x |
 | `fuzz_small_256` (256 × 200,000 calls) | 1.862 ms | 35.776 ms | **4.070 ms** | **8.79x** | 2.19x |
 
-### `libFuzzer` Throughput (3-second run, identical seed corpus, `benchmarks/fuzz_target.c`)
+### `libFuzzer` & `targeted-fuzzing` (`libtf_fuzzer`) Throughput (`benchmarks/fuzz_target.c`)
 
-| Configuration | Executions (3s) | Throughput | Peak RSS | Boundary OOB |
+| Configuration | Executions | Throughput | Peak RSS | Boundary OOB |
 |---|---:|---:|---:|---|
-| Standard ASan+UBSan + `libFuzzer` | 3,462,640 | 865,660 exec/s | 525 MB | Caught |
-| **PGS + `libFuzzer`** | **4,609,189** | **1,152,297 exec/s (1.33x)** | **441 MB** | **Caught (`region-poisoned`)** |
+| Standard ASan+UBSan + `libFuzzer` | 3,462,640 (3s) | 865,660 exec/s | 525 MB | Caught |
+| **PGS + `libFuzzer`** | **4,609,189 (3s)** | **1,152,297 exec/s (1.33x)** | **441 MB** | **Caught (`region-poisoned`)** |
+| Standard ASan+UBSan + `libtf_fuzzer` (`tf-cc`) | 1,000,001 (1.15s) | 868,713 exec/s | 440 MB | Caught |
+| **PGS + `libtf_fuzzer` (`tf-cc`)** | **1,000,001 (0.72s)** | **1,394,355 exec/s (1.61x)** | **448 MB** | **Caught (`region-poisoned`)** |
 
 ## Quick Start
 
@@ -51,6 +53,7 @@ Unverified C/C++ code and FFI boundaries keep **100% standard ASan + UBSan prote
 - **Required for building & compiling**: LLVM/Clang (tested on LLVM 22 on macOS arm64 and Linux x86_64/arm64), Python 3.9+, `make`
 - **Required for generating new proof certificates (`pgs-verify`)**: [PAL](https://github.com/project-everest/pal) (`pal` in `PATH`, `PAL_ROOT` pointing to PAL checkout) and F* (`fstar.exe` in `PATH`)
 - **Optional for full self-verification (`make all`)**: `cbmc`, `cadical`, `pict`, `pict-check`, `tla2tools`, `tmtc`
+- **Optional for fast fuzzing & LRAT equivalence verification**: [targeted-fuzzing](https://github.com/t-k/targeted-fuzzing) (`TF_ROOT`), [pulse-equiv](https://github.com/t-k/pulse-equiv) (`PULSE_EQUIV_ROOT`)
 
 ### 1. Build the LLVM PassPlugin and Runtime Library
 
@@ -117,7 +120,7 @@ Accepts all standard Clang/Clang++ flags (`-O*`, `-std=*`, `-I`, `-D`, `-U`, `-M
 
 ### `bin/pgs-verify`
 ```sh
-./bin/pgs-verify [-v] [-o <cert.json>] [--key-file <key>] [--cache-dir <dir>] [clang -I/-D/-U/-std=/ABI flags] <files...>
+./bin/pgs-verify [-v] [-o <cert.json>] [--key-file <key>] [--cache-dir <dir>] [--pulse-equiv] [--pulse-equiv-root <dir>] [clang -I/-D/-U/-std=/ABI flags] <files...>
 ```
 
 ## Security & Threat Model
@@ -139,9 +142,15 @@ make all
 # Runtime boundary-math mutation testing (TMT-C, 98/98 mutants killed)
 make mutation-rt
 
-# Benchmarks
+# Benchmarks (libFuzzer & targeted-fuzzing)
 make bench-pgs
 make bench-fuzz
+make bench-fuzz-tf
+make test-fuzz-tf
+make fuzz-rt
+
+# PulseEquiv F*-verified LRAT runtime equivalence suite
+make equiv-rt
 ```
 
 ## License

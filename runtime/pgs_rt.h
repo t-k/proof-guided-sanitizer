@@ -35,6 +35,20 @@ pgs_status_t pgs_validate_disjoint_math(uintptr_t a1,
                                         size_t c2,
                                         size_t sz2);
 
+pgs_status_t pgs_validate_2regions_disjoint_math(uintptr_t a1,
+                                                 size_t c1,
+                                                 size_t sz1,
+                                                 size_t al1,
+                                                 int allow_null1,
+                                                 uintptr_t a2,
+                                                 size_t c2,
+                                                 size_t sz2,
+                                                 size_t al2,
+                                                 int allow_null2,
+                                                 size_t *out_len1,
+                                                 size_t *out_len2,
+                                                 int *out_failed_region);
+
 /* Runtime boundary entry points called by LLVM-generated wrappers. */
 void __pgs_check_region(const void *ptr,
                         size_t count,

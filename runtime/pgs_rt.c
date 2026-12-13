@@ -92,6 +92,61 @@ pgs_status_t pgs_validate_disjoint_math(uintptr_t a1,
     return PGS_ERR_OVERLAP;
 }
 
+pgs_status_t pgs_validate_2regions_disjoint_math(uintptr_t a1,
+                                                 size_t c1,
+                                                 size_t sz1,
+                                                 size_t al1,
+                                                 int allow_null1,
+                                                 uintptr_t a2,
+                                                 size_t c2,
+                                                 size_t sz2,
+                                                 size_t al2,
+                                                 int allow_null2,
+                                                 size_t *out_len1,
+                                                 size_t *out_len2,
+                                                 int *out_failed_region) {
+    if (out_len1 == NULL || out_len2 == NULL) {
+        if (out_failed_region != NULL) {
+            *out_failed_region = 0;
+        }
+        return PGS_ERR_INVALID_META;
+    }
+
+    size_t len1 = 0, len2 = 0;
+    pgs_status_t st1 = pgs_validate_range_math(a1, c1, sz1, al1, allow_null1, &len1);
+    if (__builtin_expect(st1 != PGS_OK, 0)) {
+        if (out_failed_region != NULL) {
+            *out_failed_region = 1;
+        }
+        return st1;
+    }
+
+    pgs_status_t st2 = pgs_validate_range_math(a2, c2, sz2, al2, allow_null2, &len2);
+    if (__builtin_expect(st2 != PGS_OK, 0)) {
+        if (out_failed_region != NULL) {
+            *out_failed_region = 2;
+        }
+        return st2;
+    }
+
+    *out_len1 = len1;
+    *out_len2 = len2;
+
+    if (len1 > 0 && len2 > 0) {
+        if (__builtin_expect(!(a1 + len1 <= a2 || a2 + len2 <= a1), 0)) {
+            if (out_failed_region != NULL) {
+                *out_failed_region = 3;
+            }
+            return PGS_ERR_OVERLAP;
+        }
+    }
+
+    if (out_failed_region != NULL) {
+        *out_failed_region = 0;
+    }
+    return PGS_OK;
+}
+
 static const char *pgs_status_name(pgs_status_t st) {
     switch (st) {
         case PGS_OK: return "ok";
@@ -203,42 +258,36 @@ void __pgs_check_2regions_disjoint(const void *p1,
                                    const char *p1_name,
                                    const char *p2_name) {
     size_t len1 = 0, len2 = 0;
-    pgs_status_t st1 = pgs_validate_range_math(
-        (uintptr_t)p1, c1, sz1, al1, allow_null1, &len1);
-    if (__builtin_expect(st1 != PGS_OK, 0)) {
-        fprintf(stderr,
-                "ERROR: ProofGuidedSanitizer: %s (%s) in %s param '%s' "
-                "(ptr=%p, count=%zu, elem_size=%zu, align=%zu)\n",
-                pgs_status_name(st1), w1 ? "write" : "read",
-                func_name ? func_name : "<unknown>",
-                p1_name ? p1_name : "<p1>", p1, c1, sz1, al1);
-        pgs_abort_now();
-    }
-    pgs_status_t st2 = pgs_validate_range_math(
-        (uintptr_t)p2, c2, sz2, al2, allow_null2, &len2);
-    if (__builtin_expect(st2 != PGS_OK, 0)) {
-        fprintf(stderr,
-                "ERROR: ProofGuidedSanitizer: %s (%s) in %s param '%s' "
-                "(ptr=%p, count=%zu, elem_size=%zu, align=%zu)\n",
-                pgs_status_name(st2), w2 ? "write" : "read",
-                func_name ? func_name : "<unknown>",
-                p2_name ? p2_name : "<p2>", p2, c2, sz2, al2);
-        pgs_abort_now();
-    }
-
-    if (len1 > 0 && len2 > 0) {
-        uintptr_t a1 = (uintptr_t)p1;
-        uintptr_t a2 = (uintptr_t)p2;
-        if (__builtin_expect(!(a1 + len1 <= a2 || a2 + len2 <= a1), 0)) {
+    int failed_region = 0;
+    pgs_status_t st = pgs_validate_2regions_disjoint_math(
+        (uintptr_t)p1, c1, sz1, al1, allow_null1,
+        (uintptr_t)p2, c2, sz2, al2, allow_null2,
+        &len1, &len2, &failed_region);
+    if (__builtin_expect(st != PGS_OK, 0)) {
+        if (failed_region == 1) {
+            fprintf(stderr,
+                    "ERROR: ProofGuidedSanitizer: %s (%s) in %s param '%s' "
+                    "(ptr=%p, count=%zu, elem_size=%zu, align=%zu)\n",
+                    pgs_status_name(st), w1 ? "write" : "read",
+                    func_name ? func_name : "<unknown>",
+                    p1_name ? p1_name : "<p1>", p1, c1, sz1, al1);
+        } else if (failed_region == 2) {
+            fprintf(stderr,
+                    "ERROR: ProofGuidedSanitizer: %s (%s) in %s param '%s' "
+                    "(ptr=%p, count=%zu, elem_size=%zu, align=%zu)\n",
+                    pgs_status_name(st), w2 ? "write" : "read",
+                    func_name ? func_name : "<unknown>",
+                    p2_name ? p2_name : "<p2>", p2, c2, sz2, al2);
+        } else {
             fprintf(stderr,
                     "ERROR: ProofGuidedSanitizer: %s in %s params '%s' (%p, %zu*%zu) "
                     "and '%s' (%p, %zu*%zu)\n",
-                    pgs_status_name(PGS_ERR_OVERLAP),
+                    pgs_status_name(st),
                     func_name ? func_name : "<unknown>",
                     p1_name ? p1_name : "<p1>", p1, c1, sz1,
                     p2_name ? p2_name : "<p2>", p2, c2, sz2);
-            pgs_abort_now();
         }
+        pgs_abort_now();
     }
 
 #ifndef PGS_NO_ASAN_LINK

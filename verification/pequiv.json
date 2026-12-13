@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "suite": "pgs-rt-equiv",
+  "base_dir": "..",
+  "builds": {
+    "rt_arm64": {
+      "kind": "source",
+      "source": "verification/rt_equiv_harness.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["runtime"]
+    },
+    "rt_x86_64": {
+      "kind": "source",
+      "source": "verification/rt_equiv_harness.c",
+      "target": "x86_64-apple-macos14",
+      "include_dirs": ["runtime"]
+    },
+    "mut_off_by_one_overlap": {
+      "kind": "source",
+      "source": "verification/rt_equiv_harness.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["runtime"],
+      "mutate": {
+        "file": "runtime/pgs_rt.c",
+        "find": "!(a1 + len1 <= a2 || a2 + len2 <= a1)",
+        "replace": "!(a1 + len1 < a2 || a2 + len2 <= a1)"
+      }
+    }
+  },
+  "checks": [
+    {
+      "name": "rt 2regions fused = separate (arm64)",
+      "mode": "checked",
+      "a": {"build": "rt_arm64", "fn": "rt_check_2regions_fused"},
+      "b": {"build": "rt_arm64", "fn": "rt_check_2regions_separate"},
+      "bytes": 0,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "rt 2regions fused = separate (x86_64)",
+      "mode": "checked",
+      "a": {"build": "rt_x86_64", "fn": "rt_check_2regions_fused"},
+      "b": {"build": "rt_x86_64", "fn": "rt_check_2regions_separate"},
+      "bytes": 0,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "mutant off-by-one overlap in runtime/pgs_rt.c != separate",
+      "mode": "checked",
+      "a": {"build": "mut_off_by_one_overlap", "fn": "rt_check_2regions_fused"},
+      "b": {"build": "rt_arm64", "fn": "rt_check_2regions_separate"},
+      "bytes": 0,
+      "expect": "NotEqual (replayed)"
+    }
+  ]
+}

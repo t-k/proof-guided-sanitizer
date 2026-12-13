@@ -19,10 +19,12 @@ PLUGIN_LDFLAGS :=
 CXX_STDLIB :=
 endif
 PAL_ROOT ?= $(HOME)/.local/share/toolchains/pal
+TF_ROOT ?= $(HOME)/work/targeted-fuzzing
+PULSE_EQUIV_ROOT ?= $(HOME)/work/pulse-equiv
 PASS_PLUGIN := build/libPgsPass.$(PLUGIN_EXT)
 CADICAL ?= $(shell command -v cadical 2>/dev/null || echo cadical)
 
-.PHONY: all build-pgs verify-pgs test-pgs test-ci bench-pgs bench-fuzz cbmc-rt tla pict mutation-rt clean
+.PHONY: all build-pgs verify-pgs test-pgs test-ci bench-pgs bench-fuzz bench-fuzz-tf test-fuzz-tf fuzz-rt equiv-rt cbmc-rt tla pict mutation-rt clean
 
 all: build-pgs tla pict cbmc-rt verify-pgs test-pgs test-ci
 
@@ -87,6 +89,41 @@ bench-fuzz: build-pgs verify-pgs
 	@echo "=== libFuzzer + Proof-Guided Sanitizer (1,000,000 runs) ==="
 	./build/fuzz_pgs -runs=1000000 -max_len=1024 -print_final_stats=1 > build/fuzz_pgs.log 2>&1
 	grep -E "DONE|exec/s|stat::" build/fuzz_pgs.log
+
+bench-fuzz-tf: build-pgs verify-pgs
+	@test -x "$(TF_ROOT)/bin/tf-cc" || { echo "targeted-fuzzing not found at $(TF_ROOT) (set TF_ROOT=...)"; exit 1; }
+	TF_REAL_CC=$(LLVM_CLANG) "$(TF_ROOT)/bin/tf-cc" $(SYSROOT_FLAG) -I$(PAL_ROOT)/examples -O3 -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_asan_tf
+	TF_REAL_CC=./bin/pgs-cc "$(TF_ROOT)/bin/tf-cc" --pgs-cert=build/kernels.cert.json --pgs-strict -O3 -Wall -Wextra -Werror -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_pgs_tf
+	@echo "=== targeted-fuzzing (libtf_fuzzer) + Standard ASan+UBSan (1,000,000 runs, seed=1) ==="
+	./build/fuzz_asan_tf -seed=1 -runs=1000000 -max_len=1024 -print_final_stats=1 > build/fuzz_asan_tf.log 2>&1
+	grep -E "DONE|exec/s|stat::" build/fuzz_asan_tf.log
+	@echo "=== targeted-fuzzing (libtf_fuzzer) + Proof-Guided Sanitizer (1,000,000 runs, seed=1) ==="
+	./build/fuzz_pgs_tf -seed=1 -runs=1000000 -max_len=1024 -print_final_stats=1 > build/fuzz_pgs_tf.log 2>&1
+	grep -E "DONE|exec/s|stat::" build/fuzz_pgs_tf.log
+
+test-fuzz-tf: build-pgs verify-pgs
+	@test -x "$(TF_ROOT)/bin/tf-cc" || { echo "targeted-fuzzing not found at $(TF_ROOT) (set TF_ROOT=...)"; exit 1; }
+	TF_REAL_CC=./bin/pgs-cc "$(TF_ROOT)/bin/tf-cc" --pgs-cert=build/kernels.cert.json --pgs-strict -O2 -Wall -Wextra -Werror -DPGS_FUZZ_INJECT_OOB -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_pgs_tf_oob
+	@printf 'PGS!A' > build/tf_oob_seed.bin
+	@if ./build/fuzz_pgs_tf_oob build/tf_oob_seed.bin > build/fuzz_pgs_tf_oob.log 2>&1; then \
+		echo "ERROR: expected targeted-fuzzing to trigger boundary OOB"; exit 1; \
+	fi
+	@grep -q "region-poisoned" build/fuzz_pgs_tf_oob.log
+	@echo "[PASS] targeted-fuzzing + PGS caught injected boundary OOB (region-poisoned)"
+
+fuzz-rt:
+	@test -x "$(TF_ROOT)/bin/tf-cc" || { echo "targeted-fuzzing not found at $(TF_ROOT) (set TF_ROOT=...)"; exit 1; }
+	mkdir -p build
+	TF_REAL_CC=$(LLVM_CLANG) "$(TF_ROOT)/bin/tf-cc" $(SYSROOT_FLAG) -std=c11 -O2 -Wall -Wextra -Werror -DPGS_NO_ASAN_LINK -Iruntime -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all benchmarks/fuzz_rt_math.c runtime/pgs_rt.c -o build/fuzz_rt_math
+	./build/fuzz_rt_math -runs=500000 -max_len=128 -print_final_stats=1
+
+equiv-rt:
+	@test -f "$(PULSE_EQUIV_ROOT)/tools/pequiv-suite.py" || { echo "pulse-equiv not found at $(PULSE_EQUIV_ROOT) (set PULSE_EQUIV_ROOT=...)"; exit 1; }
+	mkdir -p build/pequiv-cache
+	python3 "$(PULSE_EQUIV_ROOT)/tools/pequiv-suite.py" verification/pequiv.json \
+		--cache-dir build/pequiv-cache \
+		--report build/pequiv-report.json \
+		--markdown build/pequiv-summary.md
 
 mutation-rt:
 	mkdir -p build
