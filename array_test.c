@@ -6,6 +6,11 @@ enum { capacity = 65544 };
 static uint16_t src[capacity];
 static int32_t dst[capacity];
 
+#ifdef PGS_TEST
+static size_t blocks;
+void count_block(void) { ++blocks; }
+#endif
+
 int main(void) {
     char header[128];
     assert(fgets(header, sizeof header, stdin));
@@ -19,7 +24,13 @@ int main(void) {
                      pattern == 1 ? (i % 2 ? 65535 : 0) : (32767 + i % 2);
             dst[i] = -1;
         }
+#ifdef PGS_TEST
+        blocks = 0;
+#endif
         pgs_map(dst + start, src + start, n);
+#ifdef PGS_TEST
+        assert(blocks == n / 16);
+#endif
         for (unsigned i = 0; i < capacity; ++i) {
             int64_t x = src[i];
             assert(dst[i] == (i >= start && i < start + n ? x * (65535 - x) : -1));

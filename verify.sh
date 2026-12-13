@@ -40,6 +40,8 @@ if (cd "$tmp" && sh check.sh); then
 elif [ "${1:-}" = auto ]; then
     echo '検証未完了。通常版を選択します。' >&2
     "$cc" $flags -c "$tmp/array.c" -o "$tmp/baseline.o"
+    "$cc" $flags "$tmp/array_test.c" "$tmp/baseline.o" -o "$tmp/fallback_test"
+    "$tmp/fallback_test" < "$tmp/array.seed.tsv"
     fn=baseline
 else
     exit 1
