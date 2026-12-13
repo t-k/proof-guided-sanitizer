@@ -1,0 +1,15 @@
+CertState	CallerKind	RegionState	Aliasing	ScalarPrecond
+Valid	Unverified	Valid	Disjoint	Satisfied
+Valid	Verified	Valid	Disjoint	Satisfied
+Valid	Unverified	HeapOOB	Disjoint	Satisfied
+Valid	Unverified	StackOOB	Disjoint	Satisfied
+Valid	Unverified	HeapUAF	Disjoint	Satisfied
+Valid	Unverified	NullNonZero	Disjoint	Satisfied
+Valid	Unverified	Misaligned	Disjoint	Satisfied
+Valid	Unverified	SizeOverflow	Disjoint	Satisfied
+Valid	Unverified	Valid	Overlapping	Satisfied
+Valid	Unverified	Valid	Disjoint	Violated
+TamperedHash	Unverified	HeapOOB	Disjoint	Satisfied
+Missing	Unverified	HeapOOB	Disjoint	Satisfied
+UnprovenFunc	Unverified	HeapOOB	Disjoint	Satisfied
+Valid	Unverified	EmptyLen	Disjoint	Satisfied

@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""
+End-to-end soundness, fail-closed, allowlist, and PICT test suite for Proof-Guided Sanitizer.
+"""
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+PGS_CC = str(REPO / "bin" / "pgs-cc")
+PGS_VERIFY = str(REPO / "bin" / "pgs-verify")
+CERT = str(REPO / "build" / "kernels.cert.json")
+KERNELS_C = str(REPO / "examples" / "kernels.c")
+DRIVER_C = str(REPO / "tests" / "soundness_driver.c")
+
+
+def run(cmd, check=False):
+    return subprocess.run(cmd, capture_output=True, text=True, check=check)
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="pgs_soundness_") as td:
+        td_path = Path(td)
+        driver_bin = str(td_path / "soundness_driver")
+        stats_json = str(td_path / "stats.json")
+
+        # 1. Build soundness_driver with pgs-cc using verified cert
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={CERT}",
+            f"--pgs-stats={stats_json}",
+            "-O3",
+            KERNELS_C,
+            DRIVER_C,
+            "-o",
+            driver_bin,
+        ])
+        assert res.returncode == 0, f"pgs-cc build failed:\n{res.stderr}"
+
+        # 2. Verify valid execution
+        res = run([driver_bin, "valid_all"])
+        assert res.returncode == 0, f"valid_all failed:\n{res.stderr}"
+        print("[PASS] valid_all")
+
+        # 3. Verify EVERY bug class is caught (non-zero exit + expected diagnostic)
+        bug_cases = [
+            ("heap_oob_write", "region-poisoned"),
+            ("heap_oob_read", "region-poisoned"),
+            ("stack_oob", "region-poisoned"),
+            ("heap_uaf", "region-poisoned"),
+            ("null_nonzero", "null-pointer"),
+            ("misaligned", "misaligned-pointer"),
+            ("size_overflow", "size-overflow"),
+            ("overlapping", "overlapping-buffers"),
+            ("scalar_precond", "precondition-violation"),
+            ("unverified_ubsan", "signed integer overflow"),
+            ("unverified_asan", "heap-buffer-overflow"),
+            ("rejected_c2pulse", "signed integer overflow"),
+            ("rejected_complex", "signed integer overflow"),
+        ]
+        for case, expected_substr in bug_cases:
+            res = run([driver_bin, case])
+            assert res.returncode != 0, f"BUG MISSED in {case}!"
+            combined = res.stderr + res.stdout
+            assert expected_substr in combined, (
+                f"Expected '{expected_substr}' in {case} output, got:\n{combined}"
+            )
+            print(f"[PASS] caught {case} ({expected_substr})")
+
+        # 4. Tampered source SHA-256 test (fail-closed fallback + strict mode)
+        tampered_c = td_path / "tampered_kernels.c"
+        shutil.copy2(KERNELS_C, tampered_c)
+        # Create cert for original copy, then modify 1 byte!
+        tamper_cert = str(td_path / "tamper.cert.json")
+        res = run([PGS_VERIFY, str(tampered_c), "-o", tamper_cert])
+        assert res.returncode == 0, f"pgs-verify failed:\n{res.stderr}"
+
+        # Now tamper the source file after certification with actual C code!
+        with open(tampered_c, "a", encoding="utf-8") as f:
+            f.write("\nint _pgs_tampered_after_verify(void) { return 42; }\n")
+
+        # 4a. Strict mode MUST fail compilation
+        strict_bin = str(td_path / "strict_out")
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={tamper_cert}",
+            "--pgs-strict",
+            "-O2",
+            str(tampered_c),
+            DRIVER_C,
+            "-o",
+            strict_bin,
+        ])
+        assert res.returncode != 0, "strict mode did NOT fail on tampered source!"
+        assert "SHA-256 mismatch" in res.stderr
+        print("[PASS] tampered source rejected in --pgs-strict mode")
+
+        # 4b. Fallback mode MUST warn, keep full ASan+UBSan, and still catch heap_oob_write
+        fallback_bin = str(td_path / "fallback_out")
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={tamper_cert}",
+            "-O2",
+            str(tampered_c),
+            DRIVER_C,
+            "-o",
+            fallback_bin,
+        ])
+        assert res.returncode == 0, f"fallback build failed:\n{res.stderr}"
+        assert "SHA-256 mismatch" in res.stderr
+        res_run = run([fallback_bin, "heap_oob_write"])
+        assert res_run.returncode != 0, "fallback mode missed heap_oob_write!"
+        assert "heap-buffer-overflow" in (res_run.stderr + res_run.stdout)
+        print("[PASS] tampered source fell back to full ASan+UBSan and caught heap_oob_write")
+
+        # 4c. Review regression: -D macro change invalidates TU SHA-256!
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={CERT}",
+            "--pgs-strict",
+            "-DEXTRA_MACRO=1",
+            "-O2",
+            KERNELS_C,
+            DRIVER_C,
+            "-o",
+            str(td_path / "macro_strict_out"),
+        ])
+        # Note: -DEXTRA_MACRO=1 doesn't change preprocessed output if unused, so test a header/macro that DOES change code!
+        hdr = td_path / "hdr.h"
+        hdr.write_text("#define DELTA 1\n", encoding="utf-8")
+        hdr_c = td_path / "hdr_test.c"
+        hdr_c.write_text(
+            '#include <stdint.h>\n#include "pal.h"\n#include "hdr.h"\n'
+            'int32_t f_hdr(uint16_t x) _ensures(return == (_specint)x + 1) {\n'
+            '    return (int32_t)x + DELTA;\n'
+            '}\n'
+            'int main(void) { return f_hdr(5) == 6 ? 0 : 1; }\n',
+            encoding="utf-8",
+        )
+        hdr_cert = str(td_path / "hdr.cert.json")
+        assert run([PGS_VERIFY, f"-I{td_path}", str(hdr_c), "-o", hdr_cert]).returncode == 0
+        # Now tamper ONLY the header (hdr.h), leaving hdr_test.c untouched!
+        hdr.write_text("#define DELTA 2147483647\n", encoding="utf-8")
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={hdr_cert}",
+            "--pgs-strict",
+            f"-I{td_path}",
+            "-O2",
+            str(hdr_c),
+            "-o",
+            str(td_path / "hdr_bin"),
+        ])
+        assert res.returncode != 0, "Header tampering was NOT caught by TU SHA-256!"
+        assert "TU SHA-256 mismatch" in res.stderr
+        print("[PASS] header tampering caught by preprocessed TU SHA-256")
+
+        # 4d. Review regression: file-scope #ifdef C2PULSE macro cheat MUST be rejected!
+        cheat_c = td_path / "file_scope_cheat.c"
+        cheat_c.write_text(
+            '#include <stdint.h>\n#include "pal.h"\n'
+            '#ifdef C2PULSE\n#define ADD_BODY(x) ((int32_t)(x) + 1)\n'
+            '#else\n#define ADD_BODY(x) ((int32_t)(x) + 2147483647)\n#endif\n'
+            'int32_t sneaky(uint16_t x) _ensures(return == (_specint)x + 1) {\n'
+            '    return ADD_BODY(x);\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        cheat_cert = td_path / "cheat.cert.json"
+        assert run([PGS_VERIFY, str(cheat_c), "-o", str(cheat_cert)]).returncode == 0
+        cheat_data = json.loads(cheat_cert.read_text())
+        sneaky_entry = cheat_data["files"][str(cheat_c.resolve())]["functions"]["sneaky"]
+        assert sneaky_entry["status"] == "unverified", f"File-scope C2PULSE cheat was NOT rejected: {sneaky_entry}"
+        print("[PASS] file-scope #ifdef C2PULSE macro cheat rejected")
+
+        # 4e. Review regression: out-of-range scalar constant (_requires(x > 256) on uint8_t) rejected!
+        narrow_c = td_path / "narrow.c"
+        narrow_c.write_text(
+            '#include <stdint.h>\n#include "pal.h"\n'
+            'uint8_t bad_narrow(uint8_t x) _requires(x > 256) { return x; }\n',
+            encoding="utf-8",
+        )
+        narrow_cert = td_path / "narrow.cert.json"
+        assert run([PGS_VERIFY, str(narrow_c), "-o", str(narrow_cert)]).returncode == 0
+        narrow_entry = json.loads(narrow_cert.read_text())["files"][str(narrow_c.resolve())]["functions"]["bad_narrow"]
+        assert narrow_entry["status"] == "unverified" and "const_out_of_type_range" in narrow_entry["reason"]
+        print("[PASS] out-of-range scalar constant rejected (no silent truncation)")
+
+        # 4f. Review regression: static verified function preserves internal linkage across 2 TUs!
+        s1_c = td_path / "static1.c"
+        s2_c = td_path / "static2.c"
+        s1_c.write_text(
+            '#include <stdint.h>\n#include "pal.h"\n'
+            'static int32_t helper(uint16_t x) _ensures(return == (_specint)x + 1) { return (int32_t)x + 1; }\n'
+            'int32_t call1(uint16_t x) { return helper(x); }\n',
+            encoding="utf-8",
+        )
+        s2_c.write_text(
+            '#include <stdint.h>\n#include "pal.h"\n'
+            'static int32_t helper(uint16_t x) _ensures(return == (_specint)x + 2) { return (int32_t)x + 2; }\n'
+            'extern int32_t call1(uint16_t x);\n'
+            'int main(void) { return (call1(10) == 11 && helper(10) == 12) ? 0 : 1; }\n',
+            encoding="utf-8",
+        )
+        s_cert = str(td_path / "static.cert.json")
+        assert run([PGS_VERIFY, str(s1_c), str(s2_c), "-o", s_cert]).returncode == 0
+        s_bin = str(td_path / "static_bin")
+        res = run([PGS_CC, f"--pgs-cert={s_cert}", "--pgs-strict", "-O2", str(s1_c), str(s2_c), "-o", s_bin])
+        assert res.returncode == 0, f"static linkage test failed to build:\n{res.stderr}"
+        assert run([s_bin]).returncode == 0
+        print("[PASS] static verified functions preserve internal linkage across TUs")
+
+        # 4g. Review regression: multiple length bounds on same array BOTH checked!
+        multi_c = td_path / "multi_len.c"
+        multi_c.write_text(
+            '#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include "pal.h"\n'
+            'void fill_multi(_array uint8_t *dst, size_t n)\n'
+            '    _requires(dst._length >= n && dst._length >= 1)\n'
+            '{\n'
+            '    size_t i = 0;\n'
+            '    while (i < n)\n'
+            '        _invariant(_live(i) && i <= n && dst._length >= n && dst._length >= 1)\n'
+            '        _decreases(n - i)\n'
+            '    {\n'
+            '        dst[i] = 7;\n'
+            '        i = i + 1;\n'
+            '    }\n'
+            '}\n'
+            'int main(void) {\n'
+            '    uint8_t *b = (uint8_t *)malloc(4);\n'
+            '    fill_multi(b, 8);\n'
+            '    free(b);\n'
+            '    return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        multi_cert = str(td_path / "multi.cert.json")
+        assert run([PGS_VERIFY, str(multi_c), "-o", multi_cert]).returncode == 0
+        multi_bin = str(td_path / "multi_bin")
+        assert run([PGS_CC, f"--pgs-cert={multi_cert}", "--pgs-strict", "-O2", str(multi_c), "-o", multi_bin]).returncode == 0
+        res = run([multi_bin])
+        assert res.returncode != 0 and "region-poisoned" in res.stderr
+        print("[PASS] multiple length bounds on same array both enforced")
+
+        # 4h. Review regression: --pgs-strict fails if -fsanitize=undefined omits address
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={CERT}",
+            "--pgs-strict",
+            "-fsanitize=undefined",
+            "-O2",
+            KERNELS_C,
+            DRIVER_C,
+            "-o",
+            str(td_path / "noasan_out"),
+        ])
+        assert res.returncode != 0
+        print("[PASS] --pgs-strict rejects -fsanitize= without address")
+
+        # 5. Missing certificate -> fallback keeps full ASan+UBSan
+        missing_bin = str(td_path / "missing_out")
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={td_path / 'does_not_exist.json'}",
+            "-O2",
+            KERNELS_C,
+            DRIVER_C,
+            "-o",
+            missing_bin,
+        ])
+        assert res.returncode == 0
+        res_run = run([missing_bin, "heap_oob_write"])
+        assert res_run.returncode != 0
+        assert "heap-buffer-overflow" in (res_run.stderr + res_run.stdout)
+        print("[PASS] missing cert fell back to full ASan+UBSan")
+
+        # 6. Allowlist enforcement: non-proven UBSan (float_cast_overflow) MUST be kept
+        # even if a function were certified with arithmetic_ub!
+        float_c = td_path / "float_test.c"
+        float_c.write_text(
+            "#include <stdio.h>\n"
+            "int float_to_int(double d) { return (int)d; }\n"
+            "int main(void) {\n"
+            "    volatile double big = 1e30;\n"
+            "    return float_to_int(big);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        import hashlib
+        f_sha = hashlib.sha256(float_c.read_bytes()).hexdigest()
+        float_cert = td_path / "float.cert.json"
+        float_cert.write_text(json.dumps({
+            "schema_version": 1,
+            "verifier": "test",
+            "files": {
+                str(float_c.resolve()): {
+                    "sha256": f_sha,
+                    "functions": {
+                        "float_to_int": {
+                            "status": "verified",
+                            "param_count": 1,
+                            "proven_classes": ["memory_safety", "arithmetic_ub"],
+                            "regions": [],
+                            "disjoint_pairs": [],
+                            "scalar_preconds": [],
+                        }
+                    },
+                }
+            },
+        }))
+        float_stats = td_path / "float_stats.json"
+        float_bin = str(td_path / "float_bin")
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={float_cert}",
+            f"--pgs-stats={float_stats}",
+            "-O2",
+            str(float_c),
+            "-o",
+            float_bin,
+        ])
+        assert res.returncode == 0, f"float build failed:\n{res.stderr}"
+        st = json.loads(float_stats.read_text())
+        assert st["ubsan_checks_kept"] >= 1, f"float_cast_overflow was NOT kept: {st}"
+        res_run = run([float_bin])
+        assert res_run.returncode != 0, "float_cast_overflow was NOT caught!"
+        assert "outside the range of representable values" in (res_run.stderr + res_run.stdout)
+        print("[PASS] allowlist preserved non-proven float_cast_overflow UBSan check")
+
+        # 7. Verify all 38 PICT rows from build/pict/pgs.tsv map cleanly to tested binaries
+        pict_path = REPO / "build" / "pict" / "pgs.tsv"
+        rows = [
+            line.split("\t")
+            for line in pict_path.read_text().splitlines()[1:]
+            if line.strip()
+        ]
+        assert len(rows) == 38, f"Expected 38 PICT rows, got {len(rows)}"
+        for cert_state, caller_kind, region_state, aliasing, precond in rows:
+            target_bin = {
+                "Valid": driver_bin,
+                "TamperedHash": fallback_bin,
+                "Missing": missing_bin,
+                "UnprovenFunc": driver_bin,
+            }[cert_state]
+            if cert_state == "UnprovenFunc":
+                if region_state in ("HeapOOB", "StackOOB", "HeapUAF"):
+                    rc = run([target_bin, "unverified_asan"]).returncode
+                    assert rc != 0
+                elif precond == "Violated":
+                    rc = run([target_bin, "unverified_ubsan"]).returncode
+                    assert rc != 0
+                else:
+                    rc = run([target_bin, "valid_all"]).returncode
+                    assert rc == 0
+            else:
+                if region_state == "HeapOOB":
+                    assert run([target_bin, "heap_oob_write"]).returncode != 0
+                elif region_state == "StackOOB":
+                    assert run([target_bin, "stack_oob"]).returncode != 0
+                elif region_state == "HeapUAF":
+                    assert run([target_bin, "heap_uaf"]).returncode != 0
+                elif region_state == "NullNonZero":
+                    assert run([target_bin, "null_nonzero"]).returncode != 0
+                elif region_state == "Misaligned":
+                    assert run([target_bin, "misaligned"]).returncode != 0
+                elif region_state == "SizeOverflow":
+                    assert run([target_bin, "size_overflow"]).returncode != 0
+                elif aliasing == "Overlapping":
+                    rc = run([target_bin, "overlapping"]).returncode
+                    if cert_state == "Valid":
+                        assert rc != 0
+                elif precond == "Violated":
+                    rc = run([target_bin, "scalar_precond"]).returncode
+                    if cert_state == "Valid":
+                        assert rc != 0
+                else:
+                    assert run([target_bin, "valid_all"]).returncode == 0
+        print(f"[PASS] all {len(rows)} PICT matrix rows verified")
+
+    print("\nALL SOUNDNESS & PICT TESTS PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

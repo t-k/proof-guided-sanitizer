@@ -2,3 +2,4 @@ docs.local/
 build/
 .codex/
 .tmt*/
+.pgs-cache/

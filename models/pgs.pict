@@ -1,0 +1,11 @@
+# Proof-Guided Sanitizer boundary & pipeline PICT model
+CertState: Valid, Missing, TamperedHash, UnprovenFunc
+CallerKind: Unverified, Verified
+RegionState: Valid, HeapOOB, StackOOB, HeapUAF, NullNonZero, Misaligned, SizeOverflow, EmptyLen
+Aliasing: Disjoint, Overlapping
+ScalarPrecond: Satisfied, Violated
+
+IF [RegionState] = "EmptyLen" THEN [Aliasing] = "Disjoint";
+IF [RegionState] = "NullNonZero" THEN [Aliasing] = "Disjoint";
+IF [RegionState] = "SizeOverflow" THEN [Aliasing] = "Disjoint";
+IF [CallerKind] = "Verified" THEN [RegionState] = "Valid" AND [Aliasing] = "Disjoint" AND [ScalarPrecond] = "Satisfied";

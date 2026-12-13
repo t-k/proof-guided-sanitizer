@@ -1,0 +1,1043 @@
+#!/usr/bin/env python3
+"""
+pgs-verify: Proof-Guided Sanitizer verification engine.
+
+Analyzes C source files annotated with PAL (pal.h), verifies candidate functions
+with PAL + F* (--report_assumes error, zero admits, no #ifndef C2PULSE divergence),
+extracts O(1)-checkable boundary preconditions, and emits a SHA-256-bound
+pgs-cert.json certificate for libPgsPass.dylib.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+LLVM_CLANG = os.environ.get("PGS_CLANG", "/opt/homebrew/opt/llvm@22/bin/clang")
+PAL_BIN = os.environ.get("PGS_PAL", shutil.which("pal") or "pal")
+FSTAR_BIN = os.environ.get("PGS_FSTAR", shutil.which("fstar.exe") or "fstar.exe")
+PAL_ROOT = os.environ.get(
+    "PAL_ROOT", os.path.expanduser("~/.local/share/toolchains/pal")
+)
+
+STD_INT_LIMITS: Dict[str, int] = {
+    "INT8_MIN": -128,
+    "INT8_MAX": 127,
+    "UINT8_MAX": 255,
+    "INT16_MIN": -32768,
+    "INT16_MAX": 32767,
+    "UINT16_MAX": 65535,
+    "INT32_MIN": -2147483648,
+    "INT32_MAX": 2147483647,
+    "UINT32_MAX": 4294967295,
+    "INT64_MIN": -9223372036854775808,
+    "INT64_MAX": 9223372036854775807,
+    "UINT64_MAX": 18446744073744073709551615,
+    "INT_MIN": -2147483648,
+    "INT_MAX": 2147483647,
+    "UINT_MAX": 4294967295,
+}
+
+# LP64 arm64/x86_64 C scalar type layout: (size, align, is_signed)
+SCALAR_TYPES: Dict[str, Tuple[int, int, bool]] = {
+    "_Bool": (1, 1, False),
+    "bool": (1, 1, False),
+    "char": (1, 1, True),
+    "signed char": (1, 1, True),
+    "unsigned char": (1, 1, False),
+    "int8_t": (1, 1, True),
+    "uint8_t": (1, 1, False),
+    "short": (2, 2, True),
+    "signed short": (2, 2, True),
+    "unsigned short": (2, 2, False),
+    "int16_t": (2, 2, True),
+    "uint16_t": (2, 2, False),
+    "int": (4, 4, True),
+    "signed int": (4, 4, True),
+    "unsigned int": (4, 4, False),
+    "int32_t": (4, 4, True),
+    "uint32_t": (4, 4, False),
+    "long": (8, 8, True),
+    "signed long": (8, 8, True),
+    "unsigned long": (8, 8, False),
+    "long long": (8, 8, True),
+    "signed long long": (8, 8, True),
+    "unsigned long long": (8, 8, False),
+    "int64_t": (8, 8, True),
+    "uint64_t": (8, 8, False),
+    "size_t": (8, 8, False),
+    "ssize_t": (8, 8, True),
+    "ptrdiff_t": (8, 8, True),
+    "intptr_t": (8, 8, True),
+    "uintptr_t": (8, 8, False),
+    "float": (4, 4, True),
+    "double": (8, 8, True),
+}
+
+UNSOUND_PAL_ANNOTATIONS = {"pal-admit", "pal-ignore", "pal-overread"}
+PAL_INDICATOR_ANNOTATIONS = {
+    "pal-requires",
+    "pal-ensures",
+    "pal-array",
+    "pal-arrayptr",
+    "pal-invariant",
+    "pal-pure",
+    "pal-total",
+    "pal-nullable",
+    "pal-out",
+    "pal-mutable",
+}
+
+
+def get_macos_sdk() -> Optional[str]:
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.check_output(
+            ["xcrun", "--show-sdk-path"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        return out if out else None
+    except Exception:
+        return None
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def strip_qualifiers(t: str) -> str:
+    t = re.sub(r"\b(const|volatile|restrict|__restrict__|__restrict)\b", "", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def parse_pointer_type(qual_type: str, desugared: str) -> Optional[Tuple[bool, int, int]]:
+    """
+    Returns (is_const_pointee, elem_size, elem_align) if pointer to known scalar,
+    or None if not a pointer (or unsupported pointee type).
+    """
+    for candidate in (qual_type, desugared):
+        s = candidate.strip()
+        if not s.endswith("*"):
+            # Could have 'const' after '*', e.g. 'int *const'
+            m = re.match(r"^(.*)\*\s*(const|restrict|volatile|\s)*$", s)
+            if not m:
+                continue
+            pointee = m.group(1).strip()
+        else:
+            pointee = s[:-1].strip()
+        is_const = bool(re.search(r"\bconst\b", pointee))
+        base = strip_qualifiers(pointee)
+        if base in SCALAR_TYPES:
+            sz, al, _ = SCALAR_TYPES[base]
+            return (is_const, sz, al)
+    return None
+
+
+def get_target_triple(extra_flags: List[str]) -> str:
+    cmd = [LLVM_CLANG, "-dumpmachine"]
+    for fl in extra_flags:
+        if fl.startswith("-target") or fl.startswith("--target="):
+            cmd.append(fl)
+    return subprocess.check_output(cmd, text=True).strip()
+
+
+def get_tool_fingerprint() -> str:
+    parts = []
+    for name, cmd in (
+        ("clang", [LLVM_CLANG, "--version"]),
+        ("pal", [PAL_BIN, "--version"]),
+        ("fstar", [FSTAR_BIN, "--version"]),
+    ):
+        try:
+            out = subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
+            parts.append(f"{name}:{out.splitlines()[0].strip()}")
+        except Exception:
+            parts.append(f"{name}:unknown")
+    return "|".join(parts)
+
+
+def preprocess_tu(src_path: Path, extra_flags: List[str], with_c2pulse: bool) -> str:
+    sdk = get_macos_sdk()
+    cmd = [LLVM_CLANG]
+    if sdk:
+        cmd += ["-isysroot", sdk]
+    cmd += ["-E", "-P", f"-I{PAL_ROOT}/examples"]
+    if with_c2pulse:
+        cmd.append("-DC2PULSE")
+    cmd += [*extra_flags, str(src_path)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"clang -E failed for {src_path}:\n{res.stderr}")
+    return res.stdout
+
+
+def strip_pal_from_preprocessed(pp_text: str) -> str:
+    """Strip __attribute__((annotate("pal-..."))) and __pal_c_assert/pal_c_assert_enabled."""
+    # Remove balanced __attribute__((annotate(...)))
+    out = []
+    i = 0
+    n = len(pp_text)
+    while i < n:
+        m = re.match(r"__attribute__\s*\(\(\s*annotate\s*\(", pp_text[i:])
+        if m:
+            j = i + m.end()
+            depth = 3  # opened (( and (
+            while j < n and depth > 0:
+                if pp_text[j] == "(":
+                    depth += 1
+                elif pp_text[j] == ")":
+                    depth -= 1
+                j += 1
+            out.append(" ")
+            i = j
+            continue
+        out.append(pp_text[i])
+        i += 1
+    s = "".join(out)
+    # Remove ({ }) empty blocks left by _assert / _ghost_stmt
+    s = re.sub(r"\(\{\s*\{\s*\}\s*\}\)", "((void)0)", s)
+    return s
+
+
+def normalize_c_tokens(s: str) -> str:
+    s = re.sub(r"\s+", " ", s).strip()
+    for _ in range(2):
+        s = re.sub(r" ?([^\w ]) ?", r"\1", s)
+    return s
+
+
+def extract_pp_function_bodies(pp_text: str, fn_names: Set[str]) -> Dict[str, str]:
+    """Extract normalized preprocessed body '{...}' for each named function."""
+    bodies: Dict[str, str] = {}
+    for fn in fn_names:
+        # Match function definition header ending in ')' followed by '{'
+        pat = re.compile(r"\b" + re.escape(fn) + r"\s*\([^;{}]*\)\s*\{")
+        m = pat.search(pp_text)
+        if not m:
+            continue
+        brace_start = m.end() - 1
+        depth = 1
+        i = brace_start + 1
+        while i < len(pp_text) and depth > 0:
+            ch = pp_text[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            bodies[fn] = normalize_c_tokens(pp_text[brace_start:i])
+    return bodies
+
+
+def int_type_bounds(qual_type: str, desugared: str) -> Optional[Tuple[int, int, bool]]:
+    """Returns (min_val, max_val, is_signed) for known C integer types."""
+    for candidate in (qual_type, desugared):
+        base = strip_qualifiers(candidate)
+        if base in SCALAR_TYPES and base not in ("float", "double"):
+            sz, _, is_signed = SCALAR_TYPES[base]
+            bits = sz * 8
+            if is_signed:
+                return (-(1 << (bits - 1)), (1 << (bits - 1)) - 1, True)
+            return (0, (1 << bits) - 1, False)
+    return None
+
+
+def collect_ast_info(node: Dict[str, Any]) -> Dict[str, Any]:
+    """Walk a FunctionDecl AST subtree to inspect annotations, calls, asm, etc."""
+    info: Dict[str, Any] = {
+        "annotations": set(),
+        "has_asm": False,
+        "has_indirect_call": False,
+        "direct_callees": set(),
+        "has_floating_point": False,
+    }
+
+    def walk(n: Any) -> None:
+        if not isinstance(n, dict):
+            return
+        kind = n.get("kind", "")
+        if kind == "AnnotateAttr":
+            # In clang AST JSON, annotation string is in inner or we parse from source;
+            # check both 'annotation' and text if present.
+            pass
+        if kind in ("GCCAsmStmt", "MSAsmStmt"):
+            info["has_asm"] = True
+        if kind == "CallExpr":
+            inner = n.get("inner", [])
+            callee_found = None
+            if inner:
+                c0 = inner[0]
+                # Drill through ImplicitCastExpr
+                while isinstance(c0, dict) and c0.get("kind") == "ImplicitCastExpr":
+                    ci = c0.get("inner", [])
+                    c0 = ci[0] if ci else {}
+                if isinstance(c0, dict) and c0.get("kind") == "DeclRefExpr":
+                    ref = c0.get("referencedDecl", {})
+                    if ref.get("kind") == "FunctionDecl":
+                        callee_found = ref.get("name")
+            if callee_found:
+                info["direct_callees"].add(callee_found)
+            else:
+                info["has_indirect_call"] = True
+        qt = n.get("type", {}).get("qualType", "")
+        if qt in ("float", "double", "long double"):
+            info["has_floating_point"] = True
+        for child in n.get("inner", []):
+            walk(child)
+
+    walk(node)
+    return info
+
+
+def extract_balanced_macro_calls(text: str, macro_name: str) -> List[str]:
+    """Extract all top-level arguments to macro_name(...) with balanced parens."""
+    results: List[str] = []
+    pattern = re.compile(r"\b" + re.escape(macro_name) + r"\s*\(")
+    pos = 0
+    while True:
+        m = pattern.search(text, pos)
+        if not m:
+            break
+        start = m.end()
+        depth = 1
+        i = start
+        while i < len(text) and depth > 0:
+            ch = text[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            results.append(text[start : i - 1].strip())
+            pos = i
+        else:
+            break
+    return results
+
+
+def strip_c_comments(s: str) -> str:
+    s = re.sub(r"/\*.*?\*/", " ", s, flags=re.S)
+    s = re.sub(r"//[^\n]*", " ", s)
+    return s
+
+
+def split_top_level_and(expr: str) -> List[str]:
+    """Split an expression by top-level '&&', respecting parentheses."""
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and expr[i : i + 2] == "&&":
+            parts.append(expr[start:i].strip())
+            i += 2
+            start = i
+            continue
+        i += 1
+    tail = expr[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def parse_int_const(tok: str) -> Optional[int]:
+    tok = tok.strip()
+    if tok in STD_INT_LIMITS:
+        return STD_INT_LIMITS[tok]
+    m = re.match(r"^(-?(?:0x[0-9a-fA-F]+|\d+))[uUlL]*$", tok)
+    if m:
+        return int(m.group(1), 0)
+    return None
+
+
+def invert_op(op: str) -> str:
+    return {
+        "==": "==",
+        "!=": "!=",
+        "<": ">",
+        "<=": ">=",
+        ">": "<",
+        ">=": "<=",
+    }[op]
+
+
+def to_icmp_op(op: str, is_signed: bool) -> str:
+    if op == "==":
+        return "eq"
+    if op == "!=":
+        return "ne"
+    prefix = "s" if is_signed else "u"
+    return prefix + {"<": "lt", "<=": "le", ">": "gt", ">=": "ge"}[op]
+
+
+def unwrap_parens(s: str) -> str:
+    s = s.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        balanced = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            if depth == 0 and idx < len(s) - 1:
+                balanced = False
+                break
+        if balanced:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def check_c2pulse_divergence(fn_text: str) -> bool:
+    """
+    Fail-closed check: return True if the function text contains any
+    C2PULSE preprocessor conditional (#ifdef/#ifndef/#if/#elif C2PULSE)
+    EXCEPT pure pal.h annotation macros.
+    """
+    span = fn_text.splitlines()
+    in_c2pulse = False
+    for line in span:
+        s = line.strip()
+        if re.match(r"^#\s*(if|ifdef|ifndef|elif)\b.*\bC2PULSE\b", s):
+            if re.match(r"^#\s*ifndef\b", s) or "!defined" in s:
+                return True
+            in_c2pulse = True
+            continue
+        if in_c2pulse:
+            if re.match(r"^#\s*(else|elif)\b", s):
+                return True
+            if re.match(r"^#\s*endif\b", s):
+                in_c2pulse = False
+                continue
+            cleaned = strip_c_comments(s).strip()
+            if cleaned and not re.match(
+                r"^(_requires|_ensures|_invariant|_decreases|_assert|_ghost_stmt|"
+                r"_refine|_refines|_refine_always|_refine_uninit|_refine_value)\b",
+                cleaned,
+            ):
+                return True
+    return False
+
+
+def run_clang_ast(src_path: Path, extra_flags: List[str]) -> Dict[str, Any]:
+    sdk = get_macos_sdk()
+    cmd = [LLVM_CLANG]
+    if sdk:
+        cmd += ["-isysroot", sdk]
+    cmd += [
+        "-fsyntax-only",
+        "-Xclang",
+        "-ast-dump=json",
+        "-DC2PULSE",
+        f"-I{PAL_ROOT}/examples",
+        *extra_flags,
+        str(src_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"clang AST dump failed for {src_path}:\n{res.stderr}")
+    return json.loads(res.stdout)
+
+
+def extract_function_span_text(
+    src_bytes: bytes, func_node: Dict[str, Any]
+) -> str:
+    rng = func_node.get("range", {})
+    begin = rng.get("begin", {})
+    end = rng.get("end", {})
+    b_off = begin.get("offset")
+    if b_off is None:
+        b_off = begin.get("expansionLoc", {}).get("offset", 0)
+    e_off = end.get("offset")
+    if e_off is None:
+        e_off = end.get("expansionLoc", {}).get("offset", b_off)
+    e_len = end.get("tokLen", 1)
+    return src_bytes[b_off : e_off + e_len].decode("utf-8", errors="replace")
+
+
+def extract_signature_text(func_text: str) -> str:
+    """Return text of function header before the opening '{' of the body."""
+    idx = func_text.find("{")
+    return func_text[:idx] if idx != -1 else func_text
+
+
+def run_pal_and_fstar(
+    src_path: Path,
+    func_names: List[str],
+    extra_flags: List[str],
+    cache_root: Path,
+    tu_sha: str,
+    tool_fp: str,
+) -> Tuple[bool, str]:
+    """
+    Runs `pal --portable --only-function ...` and `fstar.exe --report_assumes error`
+    on the given function(s). Uses content-addressed cache keyed by TU SHA-256 + tool versions.
+    """
+    key_input = json.dumps(
+        {
+            "tu_sha": tu_sha,
+            "tool_fp": tool_fp,
+            "funcs": sorted(func_names),
+            "flags": extra_flags,
+            "pal_root": PAL_ROOT,
+        },
+        sort_keys=True,
+    )
+    cache_key = hashlib.sha256(key_input.encode()).hexdigest()[:24]
+    cache_marker = cache_root / f"ok_{cache_key}.json"
+    if cache_marker.exists():
+        return True, "cached"
+
+    cache_root.mkdir(parents=True, exist_ok=True)
+    fstar_cache = cache_root / "fstar_cache"
+    fstar_cache.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="pgs_verify_") as td:
+        pulse_dir = Path(td) / "pulse"
+        pulse_dir.mkdir()
+        pal_cmd = [
+            PAL_BIN,
+            "-q",
+            "--portable",
+            "-I",
+            f"{PAL_ROOT}/examples",
+            "-DC2PULSE",
+        ]
+        for fn in func_names:
+            pal_cmd += ["--only-function", fn]
+        for fl in extra_flags:
+            if fl.startswith("-I") or fl.startswith("-D"):
+                pal_cmd.append(fl)
+        pal_cmd += [str(src_path), "-o", str(pulse_dir)]
+
+        pal_res = subprocess.run(pal_cmd, capture_output=True, text=True)
+        if pal_res.returncode != 0:
+            return False, f"pal failed: {(pal_res.stderr or pal_res.stdout).strip()[:400]}"
+
+        # Audit all transitively referenced generated .fst files for assume / admit.
+        checked_mods: Set[str] = set()
+        queue: List[str] = []
+        for fn in func_names:
+            queue.append(f"Func_{fn}")
+            queue.append(f"FuncImpl_{fn}")
+        while queue:
+            mod = queue.pop()
+            if mod in checked_mods:
+                continue
+            checked_mods.add(mod)
+            fst = pulse_dir / f"{mod}.fst"
+            if not fst.exists():
+                continue
+            txt = fst.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"\badmit\b|\bassume\s*\(", txt):
+                return False, f"referenced module {fst.name} contains assume/admit"
+            for dep in re.findall(r"\b(Func(?:Impl|Spec)?_[A-Za-z0-9_]+)\b", txt):
+                if dep not in checked_mods:
+                    queue.append(dep)
+
+        # Verify each target function module with F* --report_assumes error
+        for fn in func_names:
+            target_fst = pulse_dir / f"Func_{fn}.fst"
+            if not target_fst.exists():
+                target_fst = pulse_dir / f"FuncImpl_{fn}.fst"
+            if not target_fst.exists():
+                return False, f"missing generated module Func_{fn}.fst / FuncImpl_{fn}.fst"
+            fstar_cmd = [
+                FSTAR_BIN,
+                "--report_assumes",
+                "error",
+                "--include",
+                f"{PAL_ROOT}/pulse",
+                "--include",
+                str(pulse_dir),
+                "--cache_checked_modules",
+                "--cache_dir",
+                str(fstar_cache),
+                str(target_fst),
+            ]
+            fstar_res = subprocess.run(fstar_cmd, capture_output=True, text=True)
+            if fstar_res.returncode != 0:
+                msg = (fstar_res.stderr or fstar_res.stdout).strip()
+                return False, f"fstar failed on {fn}: {msg[-500:]}"
+
+    cache_marker.write_text(json.dumps({"ok": True, "funcs": func_names}))
+    return True, "verified"
+
+
+def verify_file(
+    src_path: Path, extra_flags: List[str], cache_root: Path, verbose: bool
+) -> Dict[str, Any]:
+    real_path = src_path.resolve()
+    src_bytes = real_path.read_bytes()
+    src_sha = sha256_file(real_path)
+    target_triple = get_target_triple(extra_flags)
+    tool_fp = get_tool_fingerprint()
+
+    # Preprocess WITHOUT C2PULSE (exact compiled TU) and WITH C2PULSE (verified TU)
+    pp_build = preprocess_tu(real_path, extra_flags, with_c2pulse=False)
+    pp_verify = strip_pal_from_preprocessed(
+        preprocess_tu(real_path, extra_flags, with_c2pulse=True)
+    )
+    tu_sha = hashlib.sha256((target_triple + "\n" + pp_build).encode("utf-8")).hexdigest()
+
+    ast = run_clang_ast(real_path, extra_flags)
+
+    # Collect all defined function names and check for separate forward declarations with AnnotateAttr
+    defined_names: Set[str] = set()
+    fwd_annotated_names: Set[str] = set()
+    current_file = str(real_path)
+    for decl in ast.get("inner", []):
+        if decl.get("kind") != "FunctionDecl":
+            continue
+        loc = decl.get("loc", {})
+        if "file" in loc:
+            current_file = str(Path(loc["file"]).resolve())
+        if current_file != str(real_path):
+            continue
+        inner = decl.get("inner", [])
+        fn_name = decl.get("name", "")
+        if not fn_name or fn_name.startswith("__"):
+            continue
+        has_body = any(c.get("kind") == "CompoundStmt" for c in inner)
+        if has_body:
+            defined_names.add(fn_name)
+        else:
+            if any(c.get("kind") == "AnnotateAttr" for c in inner):
+                fwd_annotated_names.add(fn_name)
+
+    pp_build_bodies = extract_pp_function_bodies(pp_build, defined_names)
+    pp_verify_bodies = extract_pp_function_bodies(pp_verify, defined_names)
+
+    # First pass: analyze every FunctionDecl defined in this file
+    candidates: Dict[str, Dict[str, Any]] = {}
+    results: Dict[str, Dict[str, Any]] = {}
+
+    current_file = str(real_path)
+    for decl in ast.get("inner", []):
+        if decl.get("kind") != "FunctionDecl":
+            continue
+        loc = decl.get("loc", {})
+        if "file" in loc:
+            current_file = str(Path(loc["file"]).resolve())
+        if current_file != str(real_path):
+            continue
+        # Only definitions (must have a CompoundStmt body)
+        inner = decl.get("inner", [])
+        has_body = any(c.get("kind") == "CompoundStmt" for c in inner)
+        if not has_body:
+            continue
+
+        fn_name = decl.get("name", "")
+        if not fn_name or fn_name.startswith("__"):
+            continue
+
+        fn_text = extract_function_span_text(src_bytes, decl)
+        sig_text = strip_c_comments(extract_signature_text(fn_text))
+        body_text = strip_c_comments(fn_text)
+
+        def mark_unverified(reason: str) -> None:
+            results[fn_name] = {"status": "unverified", "reason": reason}
+            if verbose:
+                print(f"  [UNVERIFIED] {fn_name}: {reason}", file=sys.stderr)
+
+        if decl.get("variadic", False):
+            mark_unverified("variadic_function")
+            continue
+
+        if re.search(r"\b(_pal_admit|_pal_ignore|_pal_overread)\b", body_text):
+            mark_unverified("contains_pal_admit_or_ignore")
+            continue
+
+        if check_c2pulse_divergence(fn_text):
+            mark_unverified("c2pulse_preprocessor_divergence")
+            continue
+
+        # Whole-TU preprocessed equivalence check (catches file-scope & header #ifdef C2PULSE macros!)
+        if (
+            fn_name not in pp_build_bodies
+            or fn_name not in pp_verify_bodies
+            or pp_build_bodies[fn_name] != pp_verify_bodies[fn_name]
+        ):
+            mark_unverified("c2pulse_preprocessed_body_mismatch")
+            continue
+
+        if fn_name in fwd_annotated_names:
+            mark_unverified("annotated_separate_declaration")
+            continue
+
+        ast_info = collect_ast_info(decl)
+        if ast_info["has_asm"]:
+            mark_unverified("inline_assembly")
+            continue
+        if ast_info["has_indirect_call"]:
+            mark_unverified("indirect_call")
+            continue
+
+        # Check if function has any PAL annotations
+        has_pal_ann = bool(
+            re.search(
+                r"\b(_requires|_ensures|_array|_arrayptr|_invariant|_pure|_total|_out|_nullable)\b",
+                fn_text,
+            )
+        )
+        if not has_pal_ann:
+            mark_unverified("no_pal_annotations")
+            continue
+
+        # Extract parameters
+        params: List[Dict[str, Any]] = []
+        param_by_name: Dict[str, Dict[str, Any]] = {}
+        param_err: Optional[str] = None
+        for idx, c in enumerate(
+            [x for x in inner if x.get("kind") == "ParmVarDecl"]
+        ):
+            pname = c.get("name", f"arg{idx}")
+            t_obj = c.get("type", {})
+            qt = t_obj.get("qualType", "")
+            dt = t_obj.get("desugaredQualType", qt)
+            ptr_info = parse_pointer_type(qt, dt)
+
+            # Check param-level PAL annotations in signature around parameter name
+            p_is_array = bool(
+                re.search(r"\b(_array|_arrayptr)\b[^,)]*\b" + re.escape(pname) + r"\b", sig_text)
+            )
+            p_is_nullable = bool(
+                re.search(r"\b_nullable\b[^,)]*\b" + re.escape(pname) + r"\b", sig_text)
+            )
+            p_is_mutable = bool(
+                re.search(r"\b_mutable\b[^,)]*\b" + re.escape(pname) + r"\b", sig_text)
+            )
+
+            p_entry: Dict[str, Any] = {
+                "index": idx,
+                "name": pname,
+                "qual_type": qt,
+                "desugared": dt,
+                "is_pointer": ptr_info is not None,
+                "is_array": p_is_array,
+                "is_nullable": p_is_nullable,
+            }
+            if ptr_info is not None:
+                is_const, elem_size, elem_align = ptr_info
+                p_entry["is_write"] = (not is_const) or p_is_mutable
+                p_entry["elem_size"] = elem_size
+                p_entry["align"] = elem_align
+            elif "*" in qt or "*" in dt:
+                param_err = f"unsupported_pointer_type:{pname}:{qt}"
+                break
+            else:
+                bounds = int_type_bounds(qt, dt)
+                if bounds is None:
+                    param_err = f"unsupported_param_type:{pname}:{qt}"
+                    break
+                p_entry["min_val"] = bounds[0]
+                p_entry["max_val"] = bounds[1]
+                p_entry["is_signed"] = bounds[2]
+
+            params.append(p_entry)
+            param_by_name[pname] = p_entry
+
+        if param_err:
+            mark_unverified(param_err)
+            continue
+
+        # Fail-closed check: count AnnotateAttr on the FunctionDecl vs extracted _requires/_ensures
+        # so macro-hidden _requires cannot silently disappear!
+        req_exprs = extract_balanced_macro_calls(sig_text, "_requires")
+        ens_exprs = extract_balanced_macro_calls(sig_text, "_ensures")
+        fn_annotate_count = sum(1 for c in inner if c.get("kind") == "AnnotateAttr")
+        if fn_annotate_count > len(req_exprs) + len(ens_exprs) + len(
+            re.findall(r"\b(_pure|_total|_rec|_decreases|_refine\w*)\b", sig_text)
+        ):
+            mark_unverified("macro_hidden_function_annotations")
+            continue
+
+        # Support MULTIPLE length constraints per array parameter (never overwrite!)
+        array_len_map: Dict[str, List[Tuple[str, int]]] = {}
+        scalar_preconds: List[Dict[str, Any]] = []
+        req_err: Optional[str] = None
+
+        for req in req_exprs:
+            for conj in split_top_level_and(req):
+                conj = unwrap_parens(conj)
+                if not conj:
+                    continue
+                # Pattern 1: p._length >= N  or  p._length == N  or  N <= p._length
+                m_len1 = re.match(
+                    r"^([A-Za-z_]\w*)\._length\s*(>=|==)\s*([A-Za-z_0-9]+)$", conj
+                )
+                m_len2 = re.match(
+                    r"^([A-Za-z_0-9]+)\s*(<=|==)\s*([A-Za-z_]\w*)\._length$", conj
+                )
+                if m_len1 or m_len2:
+                    if m_len1:
+                        arr_name, rhs_tok = m_len1.group(1), m_len1.group(3)
+                    else:
+                        arr_name, rhs_tok = m_len2.group(3), m_len2.group(1)
+                    if arr_name not in param_by_name or not param_by_name[arr_name]["is_pointer"]:
+                        req_err = f"unknown_array_in_requires:{conj}"
+                        break
+                    cval = parse_int_const(rhs_tok)
+                    if cval is not None and cval >= 0:
+                        array_len_map.setdefault(arr_name, []).append(("const", cval))
+                    elif rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"]:
+                        array_len_map.setdefault(arr_name, []).append(
+                            ("param", param_by_name[rhs_tok]["index"])
+                        )
+                    else:
+                        req_err = f"unsupported_length_expr:{conj}"
+                        break
+                    continue
+
+                # Pattern 2: scalar comparison: A op B
+                m_cmp = re.match(
+                    r"^([A-Za-z_0-9]+)\s*(<=|>=|==|!=|<|>)\s*([A-Za-z_0-9]+)$", conj
+                )
+                if m_cmp:
+                    lhs_tok, op, rhs_tok = m_cmp.group(1), m_cmp.group(2), m_cmp.group(3)
+                    lhs_c = parse_int_const(lhs_tok)
+                    rhs_c = parse_int_const(rhs_tok)
+                    if lhs_tok in param_by_name and not param_by_name[lhs_tok]["is_pointer"]:
+                        lp = param_by_name[lhs_tok]
+                        if rhs_c is not None:
+                            if not (lp["min_val"] <= rhs_c <= lp["max_val"]):
+                                req_err = f"const_out_of_type_range:{conj}"
+                                break
+                            scalar_preconds.append(
+                                {
+                                    "lhs_param": lp["index"],
+                                    "op": to_icmp_op(op, lp["is_signed"]),
+                                    "rhs_kind": "const",
+                                    "rhs_const": rhs_c,
+                                    "rhs_param": -1,
+                                    "text": conj,
+                                }
+                            )
+                            continue
+                        elif rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"]:
+                            rp = param_by_name[rhs_tok]
+                            if lp["is_signed"] != rp["is_signed"]:
+                                req_err = f"mixed_signedness_cmp:{conj}"
+                                break
+                            scalar_preconds.append(
+                                {
+                                    "lhs_param": lp["index"],
+                                    "op": to_icmp_op(op, lp["is_signed"]),
+                                    "rhs_kind": "param",
+                                    "rhs_const": 0,
+                                    "rhs_param": rp["index"],
+                                    "text": conj,
+                                }
+                            )
+                            continue
+                    elif rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"] and lhs_c is not None:
+                        rp = param_by_name[rhs_tok]
+                        if not (rp["min_val"] <= lhs_c <= rp["max_val"]):
+                            req_err = f"const_out_of_type_range:{conj}"
+                            break
+                        scalar_preconds.append(
+                            {
+                                "lhs_param": rp["index"],
+                                "op": to_icmp_op(invert_op(op), rp["is_signed"]),
+                                "rhs_kind": "const",
+                                "rhs_const": lhs_c,
+                                "rhs_param": -1,
+                                "text": conj,
+                            }
+                        )
+                        continue
+
+                # Anything else (quantifiers, array element reads, compound arithmetic) -> fail-closed!
+                req_err = f"untranslatable_requires:{conj}"
+                break
+            if req_err:
+                break
+
+        if req_err:
+            mark_unverified(req_err)
+            continue
+
+        # Build region descriptors for every pointer parameter (one per length bound!)
+        regions: List[Dict[str, Any]] = []
+        reg_err: Optional[str] = None
+        for p in params:
+            if not p["is_pointer"]:
+                continue
+            pname = p["name"]
+            if p["is_array"] or pname in array_len_map:
+                if pname not in array_len_map:
+                    reg_err = f"unbounded_array_param:{pname}"
+                    break
+                for lkind, lval in array_len_map[pname]:
+                    regions.append(
+                        {
+                            "ptr_param": p["index"],
+                            "param_name": pname,
+                            "len_kind": lkind,
+                            "len_param": lval if lkind == "param" else 0,
+                            "len_const": lval if lkind == "const" else 0,
+                            "elem_size": p["elem_size"],
+                            "align": p["align"],
+                            "is_write": p["is_write"],
+                            "allow_null_when_empty": True,
+                        }
+                    )
+            else:
+                regions.append(
+                    {
+                        "ptr_param": p["index"],
+                        "param_name": pname,
+                        "len_kind": "const",
+                        "len_param": 0,
+                        "len_const": 1,
+                        "elem_size": p["elem_size"],
+                        "align": p["align"],
+                        "is_write": p["is_write"],
+                        "allow_null_when_empty": p["is_nullable"],
+                    }
+                )
+
+        if reg_err:
+            mark_unverified(reg_err)
+            continue
+
+        # Pairwise disjointness for all distinct pointer parameters where at least one is writable
+        disjoint_pairs: List[Dict[str, int]] = []
+        for i in range(len(regions)):
+            for j in range(i + 1, len(regions)):
+                if regions[i]["ptr_param"] == regions[j]["ptr_param"]:
+                    continue
+                if regions[i]["is_write"] or regions[j]["is_write"]:
+                    disjoint_pairs.append({"a_region": i, "b_region": j})
+
+        candidates[fn_name] = {
+            "param_count": len(params),
+            "regions": regions,
+            "disjoint_pairs": disjoint_pairs,
+            "scalar_preconds": scalar_preconds,
+            "direct_callees": ast_info["direct_callees"],
+            "has_floating_point": ast_info["has_floating_point"],
+        }
+
+    # Second pass: compute transitive closure of same-file candidate callees
+    # and verify each candidate with PAL + F*.
+    # If a candidate calls a non-candidate external function, PAL will emit an assume,
+    # which run_pal_and_fstar explicitly rejects (fail-closed!).
+    for fn_name, meta in candidates.items():
+        closure: Set[str] = set()
+        stack = [fn_name]
+        while stack:
+            cur = stack.pop()
+            if cur in closure:
+                continue
+            closure.add(cur)
+            if cur in candidates:
+                for callee in candidates[cur]["direct_callees"]:
+                    if callee in candidates and callee not in closure:
+                        stack.append(callee)
+
+        ok, detail = run_pal_and_fstar(
+            real_path, sorted(closure), extra_flags, cache_root, tu_sha, tool_fp
+        )
+        if not ok:
+            results[fn_name] = {"status": "unverified", "reason": detail}
+            if verbose:
+                print(f"  [UNVERIFIED] {fn_name}: {detail}", file=sys.stderr)
+            continue
+
+        proven_classes = [
+            "memory_safety",
+            "arithmetic_ub",
+            "bounds_ub",
+            "null_alignment_ub",
+            "pointer_overflow_ub",
+            "unreachable_ub",
+        ]
+        results[fn_name] = {
+            "status": "verified",
+            "param_count": meta["param_count"],
+            "proven_classes": proven_classes,
+            "regions": meta["regions"],
+            "disjoint_pairs": meta["disjoint_pairs"],
+            "scalar_preconds": meta["scalar_preconds"],
+            "verification_detail": detail,
+        }
+        if verbose:
+            print(
+                f"  [VERIFIED]   {fn_name} ({detail}): "
+                f"{len(meta['regions'])} regions, "
+                f"{len(meta['disjoint_pairs'])} disjoint pairs, "
+                f"{len(meta['scalar_preconds'])} scalar preconds",
+                file=sys.stderr,
+            )
+
+    return {
+        "sha256": src_sha,
+        "tu_sha256": tu_sha,
+        "target_triple": target_triple,
+        "tool_fingerprint": tool_fp,
+        "functions": results,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Verify C files with PAL+F* and emit a Proof-Guided Sanitizer certificate."
+    )
+    ap.add_argument("files", nargs="+", help="C source files to verify")
+    ap.add_argument("-o", "--out", required=True, help="Output certificate JSON path")
+    ap.add_argument("-I", action="append", default=[], dest="includes", help="Include dirs")
+    ap.add_argument("-D", action="append", default=[], dest="defines", help="Preprocessor defines")
+    ap.add_argument("--cache-dir", default=".pgs-cache", help="Verification cache directory")
+    ap.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
+    args = ap.parse_args()
+
+    extra_flags: List[str] = []
+    for inc in args.includes:
+        extra_flags.append(f"-I{inc}")
+    for d in args.defines:
+        extra_flags.append(f"-D{d}")
+
+    cache_root = Path(args.cache_dir).resolve()
+    cert: Dict[str, Any] = {
+        "schema_version": 1,
+        "verifier": "pgs-verify",
+        "files": {},
+    }
+
+    for f in args.files:
+        p = Path(f).resolve()
+        if args.verbose:
+            print(f"[pgs-verify] analyzing {p}", file=sys.stderr)
+        cert["files"][str(p)] = verify_file(p, extra_flags, cache_root, args.verbose)
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(cert, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if args.verbose:
+        print(f"[pgs-verify] wrote {out_path}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
