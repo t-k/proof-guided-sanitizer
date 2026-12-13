@@ -147,6 +147,36 @@ def preprocess_snapshot(
     return 0, tu_sha, ""
 
 
+def build_pass_env(
+    cert: Optional[str] = None,
+    source_file: Optional[str] = None,
+    tu_sha: Optional[str] = None,
+    key_file: Optional[str] = None,
+    stats_file: Optional[str] = None,
+    strict: bool = False,
+) -> Dict[str, str]:
+    """
+    Pass plugin configuration via environment variables rather than -mllvm so
+    libPgsPass works across LLVM 18, 19, 20, 21, 22, and 23+.
+    """
+    env = dict(os.environ)
+    for k in ("PGS_CERT", "PGS_SOURCE_FILE", "PGS_TU_SHA256", "PGS_KEY_FILE", "PGS_STATS", "PGS_STRICT"):
+        env.pop(k, None)
+    if cert:
+        env["PGS_CERT"] = cert
+    if source_file:
+        env["PGS_SOURCE_FILE"] = source_file
+    if tu_sha:
+        env["PGS_TU_SHA256"] = tu_sha
+    if key_file:
+        env["PGS_KEY_FILE"] = key_file
+    if stats_file:
+        env["PGS_STATS"] = stats_file
+    if strict:
+        env["PGS_STRICT"] = "1"
+    return env
+
+
 def aggregate_stats(per_tu_paths: List[Path], out_path: str) -> None:
     """Aggregate per-TU JSON stats written by libPgsPass into a single summary JSON."""
     entries = []
@@ -366,26 +396,18 @@ def main() -> int:
             cmd = [LLVM_CLANG]
             if sdk:
                 cmd += ["-isysroot", sdk]
-            cmd += base_san_flags
-            cmd += [
-                f"-fpass-plugin={PASS_PLUGIN}",
-                "-mllvm",
-                f"-pgs-cert={pgs_cert}",
-                "-mllvm",
-                f"-pgs-source-file={src_real}",
-                "-mllvm",
-                f"-pgs-tu-sha256={tu_sha}",
-            ]
-            if pgs_key_file:
-                cmd += ["-mllvm", f"-pgs-key-file={pgs_key_file}"]
-            if pgs_stats:
-                cmd += ["-mllvm", f"-pgs-stats={pgs_stats}"]
-            if pgs_strict:
-                cmd += ["-mllvm", "-pgs-strict"]
-            cmd += replaced_args
+            cmd += base_san_flags + [f"-fpass-plugin={PASS_PLUGIN}"] + replaced_args
+            cenv = build_pass_env(
+                cert=pgs_cert,
+                source_file=str(src_real),
+                tu_sha=tu_sha,
+                key_file=pgs_key_file,
+                stats_file=pgs_stats,
+                strict=pgs_strict,
+            )
             if pgs_verbose:
                 print("[pgs-cc]", " ".join(cmd), file=sys.stderr)
-            return subprocess.run(cmd).returncode
+            return subprocess.run(cmd, env=cenv).returncode
 
         # Case 2: Multi-file compile+link -> compile each certified .c via immutable .i -> .o
         # with its own exact TU SHA-256 and per-TU stats file, then aggregate stats & link!
@@ -427,38 +449,35 @@ def main() -> int:
                     if rc != 0:
                         sys.stderr.write(err)
                         return rc
-                    ccmd = [LLVM_CLANG]
-                    if sdk:
-                        ccmd += ["-isysroot", sdk]
-                    ccmd += base_san_flags
-                    ccmd += [
-                        f"-fpass-plugin={PASS_PLUGIN}",
-                        "-mllvm",
-                        f"-pgs-cert={pgs_cert}",
-                        "-mllvm",
-                        f"-pgs-source-file={src_real}",
-                        "-mllvm",
-                        f"-pgs-tu-sha256={tu_sha}",
-                    ]
-                    if pgs_key_file:
-                        ccmd += ["-mllvm", f"-pgs-key-file={pgs_key_file}"]
+                    st_file: Optional[str] = None
                     if pgs_stats and is_in_cert:
                         st_path = td / f"stats_{idx}.json"
                         per_tu_stats.append(st_path)
-                        ccmd += ["-mllvm", f"-pgs-stats={st_path}"]
-                    if pgs_strict and is_in_cert:
-                        ccmd += ["-mllvm", "-pgs-strict"]
+                        st_file = str(st_path)
+                    ccmd = [LLVM_CLANG]
+                    if sdk:
+                        ccmd += ["-isysroot", sdk]
+                    ccmd += base_san_flags + [f"-fpass-plugin={PASS_PLUGIN}"]
                     ccmd += non_source_flags + ["-c", str(snap_i), "-o", str(obj_out)]
+                    cenv = build_pass_env(
+                        cert=pgs_cert,
+                        source_file=str(src_real),
+                        tu_sha=tu_sha,
+                        key_file=pgs_key_file,
+                        stats_file=st_file,
+                        strict=pgs_strict and is_in_cert,
+                    )
                 else:
                     ccmd = [LLVM_CLANG]
                     if sdk:
                         ccmd += ["-isysroot", sdk]
                     ccmd += base_san_flags + [f"-I{PAL_ROOT}/examples"]
                     ccmd += non_source_flags + ["-c", src, "-o", str(obj_out)]
+                    cenv = build_pass_env()
 
                 if pgs_verbose:
                     print("[pgs-cc:compile]", " ".join(ccmd), file=sys.stderr)
-                cres = subprocess.run(ccmd)
+                cres = subprocess.run(ccmd, env=cenv)
                 if cres.returncode != 0:
                     return cres.returncode
                 obj_map[src] = str(obj_out)
@@ -518,21 +537,24 @@ def main() -> int:
         cmd = [compiler_bin]
         if sdk:
             cmd += ["-isysroot", sdk]
-        cmd += base_san_flags + [f"-I{PAL_ROOT}/examples"]
+        cmd += base_san_flags
+        if Path(PAL_ROOT, "examples").exists():
+            cmd += [f"-I{PAL_ROOT}/examples"]
+        cenv = build_pass_env()
         if plugin_ok and pgs_cert:
-            cmd += [f"-fpass-plugin={PASS_PLUGIN}", "-mllvm", f"-pgs-cert={pgs_cert}"]
-            if pgs_key_file:
-                cmd += ["-mllvm", f"-pgs-key-file={pgs_key_file}"]
-            if pgs_stats:
-                cmd += ["-mllvm", f"-pgs-stats={pgs_stats}"]
-            if pgs_strict:
-                cmd += ["-mllvm", "-pgs-strict"]
+            cmd += [f"-fpass-plugin={PASS_PLUGIN}"]
+            cenv = build_pass_env(
+                cert=pgs_cert,
+                key_file=pgs_key_file,
+                stats_file=pgs_stats,
+                strict=pgs_strict,
+            )
         cmd += clang_args
         if not compile_only and rt_ok:
             cmd.append(RT_LIB)
         if pgs_verbose:
             print("[pgs-cc]", " ".join(cmd), file=sys.stderr)
-        return subprocess.run(cmd).returncode
+        return subprocess.run(cmd, env=cenv).returncode
     finally:
         tmp_dir.cleanup()
 

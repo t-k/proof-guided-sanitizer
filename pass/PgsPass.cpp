@@ -1086,22 +1086,35 @@ class ProofGuidedSanitizerPass
     : public PassInfoMixin<ProofGuidedSanitizerPass> {
 public:
     PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+        bool StrictMode = PgsStrict;
+        if (!StrictMode) {
+            if (const char *Env = std::getenv("PGS_STRICT")) {
+                if (StringRef(Env) == "1" || StringRef(Env) == "true")
+                    StrictMode = true;
+            }
+        }
+
         std::string CertFile = PgsCertPath;
         if (CertFile.empty()) {
             if (const char *Env = std::getenv("PGS_CERT"))
                 CertFile = Env;
         }
         if (CertFile.empty()) {
-            if (PgsStrict)
+            if (StrictMode)
                 report_fatal_error("PGS: -pgs-cert not specified in strict mode");
             return PreservedAnalyses::all();
         }
 
-        std::string SrcFile = PgsSourceFile.empty() ? M.getSourceFileName()
-                                                    : std::string(PgsSourceFile);
+        std::string SrcFile = PgsSourceFile;
+        if (SrcFile.empty()) {
+            if (const char *Env = std::getenv("PGS_SOURCE_FILE"))
+                SrcFile = Env;
+        }
+        if (SrcFile.empty())
+            SrcFile = M.getSourceFileName();
         SmallString<256> RealSrc;
         if (sys::fs::real_path(SrcFile, RealSrc)) {
-            if (PgsStrict)
+            if (StrictMode)
                 report_fatal_error(Twine("PGS: cannot resolve source file: ") + SrcFile);
             return PreservedAnalyses::all();
         }
@@ -1115,7 +1128,7 @@ public:
         FileCert FCert;
         std::string ErrMsg;
         if (!loadFileCert(CertFile, RealSrc, KeyFile, FCert, ErrMsg)) {
-            if (PgsStrict)
+            if (StrictMode)
                 report_fatal_error(Twine("PGS: ") + ErrMsg);
             errs() << "PGS warning (fail-closed, keeping full ASan+UBSan): "
                    << ErrMsg << "\n";
@@ -1133,7 +1146,7 @@ public:
                 std::string Msg = "TU SHA-256 mismatch for " + std::string(RealSrc) +
                                   " (expected " + FCert.TuSha256 + ", actual " +
                                   (ProvidedTuSha.empty() ? "<none>" : ProvidedTuSha) + ")";
-                if (PgsStrict)
+                if (StrictMode)
                     report_fatal_error(Twine("PGS: ") + Msg);
                 errs() << "PGS warning (fail-closed, keeping full ASan+UBSan): "
                        << Msg << "\n";
@@ -1144,7 +1157,7 @@ public:
             if (!computeFileSha256(RealSrc, ActualSha) || ActualSha != FCert.Sha256) {
                 std::string Msg = "SHA-256 mismatch for " + std::string(RealSrc) +
                                   " (expected " + FCert.Sha256 + ", actual " + ActualSha + ")";
-                if (PgsStrict)
+                if (StrictMode)
                     report_fatal_error(Twine("PGS: ") + Msg);
                 errs() << "PGS warning (fail-closed, keeping full ASan+UBSan): "
                        << Msg << "\n";
