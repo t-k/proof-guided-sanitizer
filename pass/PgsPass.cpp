@@ -1116,11 +1116,11 @@ void writeStatsJson(StringRef Path, StringRef SourcePath, const PgsStats &S) {
 
 class ProofGuidedSanitizerPass
     : public PassInfoMixin<ProofGuidedSanitizerPass> {
-    OptimizationLevel OptLevel;
+    bool IsOptAtLeastO2;
 
 public:
-    explicit ProofGuidedSanitizerPass(OptimizationLevel Level = OptimizationLevel::O2)
-        : OptLevel(Level) {}
+    explicit ProofGuidedSanitizerPass(bool OptAtLeastO2 = true)
+        : IsOptAtLeastO2(OptAtLeastO2) {}
 
     PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
         bool StrictMode = PgsStrict;
@@ -1216,7 +1216,7 @@ public:
                 continue;
             }
             const FuncCert &FC = It->second;
-            if (FC.RequiresOpt2 && OptLevel.getSpeedupLevel() < 2) {
+            if (FC.RequiresOpt2 && !IsOptAtLeastO2) {
                 Stats.UnverifiedFunctions++;
                 continue;
             }
@@ -1303,7 +1303,10 @@ llvmGetPassPluginInfo() {
         [](PassBuilder &PB) {
             PB.registerPipelineStartEPCallback(
                 [](ModulePassManager &MPM, OptimizationLevel Level) {
-                    MPM.addPass(ProofGuidedSanitizerPass(Level));
+                    bool OptAtLeastO2 =
+                        (Level != OptimizationLevel::O0 &&
+                         Level != OptimizationLevel::O1);
+                    MPM.addPass(ProofGuidedSanitizerPass(OptAtLeastO2));
                 });
             PB.registerPipelineParsingCallback(
                 [](StringRef Name, ModulePassManager &MPM,
