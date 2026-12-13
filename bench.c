@@ -1,25 +1,17 @@
 #include <stdio.h>
 #include <time.h>
 #include <assert.h>
-#include "baseline.c"
-#include "kernel.c"
+#include "pgs.h"
+void reference_map(int32_t *, const uint16_t *, size_t);
 
 enum { N = 65536, rounds = 512, samples = 9 };
 static uint16_t input[N];
 static int32_t output[N];
 
-#define MAP(fn) \
-static __attribute__((noinline)) void map_##fn(void) { \
-    for (size_t i = 0; i < N; ++i) output[i] = fn(input[i]); \
-}
-MAP(baseline)
-MAP(guided)
-
-static double measure(void (*map)(void)) {
+static double measure(void (*map)(int32_t *, const uint16_t *, size_t)) {
     clock_t start = clock();
     for (int j = 0; j < rounds; ++j) {
-        map();
-        __asm__ volatile("" ::: "memory");
+        map(output, input, N);
     }
     double elapsed = (double)(clock() - start) / CLOCKS_PER_SEC;
     for (size_t i = 0; i < N; ++i)
@@ -39,7 +31,7 @@ static double median(double *v) {
 
 int main(void) {
     for (size_t i = 0; i < N; ++i) input[i] = (uint16_t)i;
-    void (*maps[])(void) = { map_baseline, map_guided };
+    void (*maps[])(int32_t *, const uint16_t *, size_t) = { reference_map, pgs_map };
     double t[2][samples];
     for (int i = 0; i < samples; ++i)
         for (int j = 0; j < 2; ++j) {
