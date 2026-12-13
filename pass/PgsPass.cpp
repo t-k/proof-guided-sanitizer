@@ -411,6 +411,16 @@ bool parseFuncCert(StringRef Name, const json::Object &Obj, FuncCert &Out) {
     return true;
 }
 
+bool isHex64(StringRef S) {
+    if (S.size() != 64)
+        return false;
+    for (unsigned char C : S) {
+        if (!((C >= '0' && C <= '9') || (C >= 'a' && C <= 'f') || (C >= 'A' && C <= 'F')))
+            return false;
+    }
+    return true;
+}
+
 bool loadFileCert(StringRef CertPath, StringRef RealSourcePath,
                   StringRef KeyFile, FileCert &Out, std::string &ErrMsg) {
     auto BufOrErr = MemoryBuffer::getFile(CertPath);
@@ -436,7 +446,15 @@ bool loadFileCert(StringRef CertPath, StringRef RealSourcePath,
         return false;
     }
     auto Version = Root->getInteger("schema_version");
-    if (!Version || (*Version != 1 && *Version != 2)) {
+    if (!Version) {
+        ErrMsg = "unsupported certificate schema_version";
+        return false;
+    }
+    if (*Version == 2) {
+        ErrMsg = "outdated certificate schema_version 2 (tu_sha256 now binds raw linemarker-preserving .i snapshots); regenerate with pgs-verify";
+        return false;
+    }
+    if (*Version != 1 && *Version != 3) {
         ErrMsg = "unsupported certificate schema_version";
         return false;
     }
@@ -464,14 +482,22 @@ bool loadFileCert(StringRef CertPath, StringRef RealSourcePath,
     }
 
     auto Sha = FileObj->getString("sha256");
-    if (!Sha || Sha->size() != 64) {
+    if (!Sha || !isHex64(*Sha)) {
         ErrMsg = "missing or malformed sha256 in certificate";
         return false;
     }
     Out.Sha256 = Sha->str();
 
-    if (auto TuSha = FileObj->getString("tu_sha256")) {
-        if (TuSha->size() != 64) {
+    if (*Version == 3) {
+        auto TuSha = FileObj->getString("tu_sha256");
+        if (!TuSha || !isHex64(*TuSha)) {
+            ErrMsg = "schema_version 3 certificate requires a valid 64-hex tu_sha256";
+            return false;
+        }
+        Out.TuSha256 = TuSha->str();
+    } else if (FileObj->find("tu_sha256") != FileObj->end()) {
+        auto TuSha = FileObj->getString("tu_sha256");
+        if (!TuSha || !isHex64(*TuSha)) {
             ErrMsg = "malformed tu_sha256 in certificate";
             return false;
         }

@@ -1,0 +1,9 @@
+# PGS driver (-Wall -Wextra -Werror + preprocessor flags + header linemarkers) PICT model
+BuildMode: CompileOnlyC, CompileAndLinkC, MixedCxxLink
+WarningLevel: Default, WallWextraWerror
+PreprocFlags: None, JoinedI_D_U, SeparatedI_Isystem_Include, StdAndQuote_Wp, XpreprocessorAndUndef
+HeaderContent: Plain, UserStaticInline, SystemHeaderInline
+CertStatus: Certified, Uncertified
+
+IF [PreprocFlags] = "XpreprocessorAndUndef" THEN [BuildMode] = "CompileOnlyC" AND [HeaderContent] = "Plain";
+IF [BuildMode] = "MixedCxxLink" THEN [PreprocFlags] <> "StdAndQuote_Wp";

@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -18,19 +19,29 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 PGS_CC = str(REPO / "bin" / "pgs-cc")
 PGS_CXX = str(REPO / "bin" / "pgs-cxx")
+sys.path.insert(0, str(REPO / "tools"))
+from pgs_cli import (  # noqa: E402
+    compute_tu_sha256 as cli_compute_tu_sha256,
+    extract_warning_flags,
+    split_clang_flags,
+    strip_linemarkers_for_analysis,
+    strip_link_only_flags,
+    strip_pp_only_flags,
+)
 
 
 def run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
-def compute_tu_sha256(src_path: Path, abi_flags=None) -> str:
+def compute_tu_sha256(src_path: Path, abi_flags=None, pp_flags=None) -> str:
     triple = run([PGS_CC, "-dumpmachine"]).stdout.strip()
-    pp = run([PGS_CC, "-E", "-P", str(src_path)])
-    assert pp.returncode == 0, f"-E -P failed:\n{pp.stderr}"
-    abi = sorted(abi_flags or [])
-    header = triple + "\n" + (" ".join(abi) + "\n" if abi else "")
-    return hashlib.sha256((header + pp.stdout).encode("utf-8")).hexdigest()
+    pp = subprocess.run(
+        [PGS_CC, "-E", *(pp_flags or []), *(abi_flags or []), str(src_path.resolve())],
+        capture_output=True,
+    )
+    assert pp.returncode == 0, f"-E failed:\n{pp.stderr.decode('utf-8', errors='replace')}"
+    return cli_compute_tu_sha256(triple, abi_flags or [], pp.stdout)
 
 
 def main() -> int:
@@ -107,7 +118,7 @@ def main() -> int:
         src_sha = hashlib.sha256(kern_c.read_bytes()).hexdigest()
         tu_sha = compute_tu_sha256(kern_c)
         cert_obj = {
-            "schema_version": 2,
+            "schema_version": 3,
             "verifier": "ci-portable",
             "files": {
                 str(kern_c.resolve()): {
@@ -238,6 +249,438 @@ def main() -> int:
         assert r_cpp.returncode == 0, f"pgs-cxx failed:\n{r_cpp.stderr}"
         assert run([cpp_bin]).returncode == 0
         print("[PASS] pgs-cxx mixed C/C++ verified")
+
+        # 7. pgs_cli unit checks (strip_pp_only_flags, strip_link_only_flags, extract_warning_flags, strip_linemarkers)
+        sample_flags = [
+            "-std=c11", "--std=c11", "-O2", "-Wall", "-Werror",
+            "-I", "dir1", "-Idir2", "-D", "A=1", "-DB=2", "-U", "C", "-UD",
+            "-isystem", "sys1", "-isystemsys2", "-isystem-after", "sys3",
+            "-iquote", "q1", "-idirafter", "id1", "-include", "inc.h",
+            "-include-pch", "p.pch", "-imacros", "m.h",
+            "-iframework", "fw1", "-iframeworkwithsysroot", "fw2",
+            "-iprefix", "pre", "-iwithprefix", "wp", "-iwithprefixbefore", "wpb",
+            "-F", "fwdir", "-Ffwdir2", "-Xpreprocessor", "-DFOO", "-Wp,-DBAR",
+            "-nostdinc", "-nostdinc++", "-undef", "-c", "foo.c", "-o", "foo.o",
+        ]
+        stripped_compile = strip_pp_only_flags(sample_flags)
+        assert stripped_compile == ["-std=c11", "--std=c11", "-O2", "-Wall", "-Werror", "-c", "foo.c", "-o", "foo.o"], stripped_compile
+        stripped_link = strip_pp_only_flags(sample_flags, keep_framework=True)
+        assert stripped_link == ["-std=c11", "--std=c11", "-O2", "-Wall", "-Werror", "-F", "fwdir", "-Ffwdir2", "-c", "foo.c", "-o", "foo.o"], stripped_link
+        # Paired operands must not be misclassified across PP/link stripping or split_clang_flags
+        assert strip_pp_only_flags(["-Xlinker", "-I", "-Xlinker", "/custom/ld", "-Idir", "a.o"]) == [
+            "-Xlinker", "-I", "-Xlinker", "/custom/ld", "a.o"
+        ]
+        assert strip_link_only_flags(["-include", "config.a", "-isystem", "headers.dylib", "-L", "/lib", "extra.o"]) == [
+            "-include", "config.a", "-isystem", "headers.dylib"
+        ]
+        pp_xl, _, _, cnd_xl = split_clang_flags(["-Xlinker", "-I", "-DOK=1", "a.c"])
+        assert pp_xl == ["-DOK=1"] and cnd_xl == ["-Xlinker", "-I", "-DOK=1", "a.c"], (pp_xl, cnd_xl)
+        # normalize_c_tokens must preserve whitespace/punctuation inside C string/char literals AND operator boundaries
+        from pgs_verify import extract_pp_function_bodies, normalize_c_tokens
+        assert normalize_c_tokens('sizeof("a b")') != normalize_c_tokens('sizeof("a  b")')
+        assert normalize_c_tokens('const char *s = "a + b";') != normalize_c_tokens('const char *s = "a+b";')
+        assert normalize_c_tokens("a + ++b") != normalize_c_tokens("a++ + b")
+        bodies_brace = extract_pp_function_bodies('int f(void) { const char *s = "}"; return __builtin_LINE(); }', {"f"})
+        assert "__builtin_LINE" in bodies_brace["f"], bodies_brace
+        # ABI flag order must be preserved (last flag wins in Clang)
+        assert split_clang_flags(["-funsigned-char", "-fsigned-char"])[2] == ["-funsigned-char", "-fsigned-char"]
+        assert split_clang_flags(["-fsigned-char", "-funsigned-char"])[2] == ["-fsigned-char", "-funsigned-char"]
+        link_sample = [
+            "-O2", "-Wall", "-L", "/tmp/lib", "-L/tmp/lib2", "-l", "m", "-lz",
+            "-framework", "CoreFoundation", "-Xlinker", "-dead_strip", "-Wl,-rpath,/tmp",
+            "-rdynamic", "extra.o", "libfoo.a",
+        ]
+        assert strip_link_only_flags(link_sample) == ["-O2", "-Wall"], strip_link_only_flags(link_sample)
+        assert extract_warning_flags(["-Wall", "-Werror", "-Wl,-z,relro", "-Wp,-DX", "-w", "-o", "-Wno-error"]) == ["-Wall", "-Werror", "-w"]
+        pp_with_lm = (
+            '# 1 "/path/to/foo.c"\n'
+            '# 1 "<built-in>" 1\n'
+            '# 42 "/usr/include/stdint.h" 1 3 4\n'
+            "#pragma clang diagnostic push\n"
+            'const char *u = "\u2028";\n'
+            '# 99 "/path/with \\"quote\\"/h.h" 2\n'
+            "#pragma clang diagnostic pop\n"
+        )
+        assert strip_linemarkers_for_analysis(pp_with_lm) == (
+            '#pragma clang diagnostic push\nconst char *u = "\u2028";\n#pragma clang diagnostic pop\n'
+        )
+        # Raw .i byte hashing must distinguish U+2028 vs U+2029 and linemarker changes
+        h_2028 = cli_compute_tu_sha256("arm64-apple-darwin", [], b'const char *s = "\xe2\x80\xa8";\n')
+        h_2029 = cli_compute_tu_sha256("arm64-apple-darwin", [], b'const char *s = "\xe2\x80\xa9";\n')
+        assert h_2028 != h_2029, "TU SHA-256 must distinguish U+2028 and U+2029"
+        h_lm1 = cli_compute_tu_sha256("arm64-apple-darwin", [], b'# 1 "a.c"\nint x;\n')
+        h_lm2 = cli_compute_tu_sha256("arm64-apple-darwin", [], b'# 2 "a.c"\nint x;\n')
+        assert h_lm1 != h_lm2, "TU SHA-256 must bind linemarkers (affecting __builtin_LINE/__builtin_FILE)"
+        print("[PASS] pgs_cli flag stripping, linemarker preservation, and raw TU SHA-256 checks verified")
+
+        # 8. -Wall -Wextra -Werror with preprocessor flags and header static inline (O13, O14, O15)
+        werr_dir = td_path / "werr"
+        inc_dir = werr_dir / "inc"
+        sys_dir = werr_dir / "sysinc"
+        inc_dir.mkdir(parents=True)
+        sys_dir.mkdir(parents=True)
+        (inc_dir / "user_hdr.h").write_text(
+            "static inline int user_unused_inline(int x) { return x + 1; }\n"
+            "static inline int user_used_inline(int x) { return x + 2; }\n",
+            encoding="utf-8",
+        )
+        (inc_dir / "forced_inc.h").write_text(
+            "#define FORCED_INC_VAL 3\n",
+            encoding="utf-8",
+        )
+        (sys_dir / "sys_hdr.h").write_text(
+            "static int sys_unused_static(int x) { return x + 10; }\n"
+            "static inline int sys_unused_inline(int x) { return x + 11; }\n",
+            encoding="utf-8",
+        )
+
+        # PICT 2-way matrix (19 rows from models/pgs_cc_werror.pict + models/pgs_cc_werror.seed.tsv)
+        pict_rows = [
+            ("CompileOnlyC", "Default", "None", "Plain", "Certified"),
+            ("CompileOnlyC", "WallWextraWerror", "JoinedI_D_U", "UserStaticInline", "Certified"),
+            ("CompileOnlyC", "WallWextraWerror", "JoinedI_D_U", "SystemHeaderInline", "Certified"),
+            ("CompileOnlyC", "WallWextraWerror", "SeparatedI_Isystem_Include", "SystemHeaderInline", "Certified"),
+            ("CompileOnlyC", "WallWextraWerror", "StdAndQuote_Wp", "UserStaticInline", "Certified"),
+            ("CompileAndLinkC", "WallWextraWerror", "JoinedI_D_U", "UserStaticInline", "Certified"),
+            ("CompileAndLinkC", "WallWextraWerror", "SeparatedI_Isystem_Include", "SystemHeaderInline", "Certified"),
+            ("CompileAndLinkC", "WallWextraWerror", "JoinedI_D_U", "UserStaticInline", "Uncertified"),
+            ("MixedCxxLink", "WallWextraWerror", "JoinedI_D_U", "UserStaticInline", "Certified"),
+            ("CompileOnlyC", "WallWextraWerror", "XpreprocessorAndUndef", "Plain", "Certified"),
+            ("MixedCxxLink", "Default", "JoinedI_D_U", "Plain", "Uncertified"),
+            ("CompileAndLinkC", "Default", "StdAndQuote_Wp", "SystemHeaderInline", "Uncertified"),
+            ("CompileAndLinkC", "Default", "StdAndQuote_Wp", "Plain", "Uncertified"),
+            ("MixedCxxLink", "WallWextraWerror", "None", "UserStaticInline", "Uncertified"),
+            ("CompileOnlyC", "Default", "SeparatedI_Isystem_Include", "Plain", "Uncertified"),
+            ("MixedCxxLink", "Default", "SeparatedI_Isystem_Include", "UserStaticInline", "Uncertified"),
+            ("MixedCxxLink", "WallWextraWerror", "None", "SystemHeaderInline", "Uncertified"),
+            ("CompileOnlyC", "Default", "XpreprocessorAndUndef", "Plain", "Uncertified"),
+            ("CompileAndLinkC", "Default", "None", "UserStaticInline", "Uncertified"),
+        ]
+        pict_tsv = REPO / "build" / "pict" / "pgs_cc_werror.tsv"
+        if pict_tsv.exists():
+            lines = [tuple(ln.strip().split("\t")) for ln in pict_tsv.read_text(encoding="utf-8").splitlines()[1:] if ln.strip()]
+            assert lines == pict_rows, "Embedded PICT rows drifted from build/pict/pgs_cc_werror.tsv"
+
+        is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
+        for idx, (mode, warn, pp_kind, hdr_kind, cert_st) in enumerate(pict_rows):
+            case_dir = werr_dir / f"case_{idx}"
+            case_dir.mkdir()
+            src_lines = []
+            if hdr_kind == "UserStaticInline":
+                src_lines.append('#include "user_hdr.h"')
+            elif hdr_kind == "SystemHeaderInline":
+                src_lines.append("#include <sys_hdr.h>")
+                if is_arm64 and sys.platform == "darwin":
+                    src_lines.append("#include <arm_neon.h>")
+            # Verify preprocessor flags actually reached preprocessing
+            if pp_kind == "JoinedI_D_U":
+                src_lines.append("#if FOO != 1\n#error FOO missing\n#endif")
+                src_lines.append("#ifdef BAR\n#error BAR not undefined\n#endif")
+            elif pp_kind == "SeparatedI_Isystem_Include":
+                src_lines.append("#if FORCED_INC_VAL != 3\n#error forced_inc missing\n#endif")
+            elif pp_kind in ("StdAndQuote_Wp", "XpreprocessorAndUndef"):
+                src_lines.append("#if BAZ != 1\n#error BAZ missing\n#endif")
+            body_expr = "user_used_inline(x)" if hdr_kind == "UserStaticInline" else "(x + 2)"
+            src_lines.append(f"int werr_fn(int x) {{ return {body_expr}; }}")
+            src_c = case_dir / "unit.c"
+            src_c.write_text("\n".join(src_lines) + "\n", encoding="utf-8")
+
+            flags = []
+            if warn == "WallWextraWerror":
+                flags += ["-Wall", "-Wextra", "-Werror"]
+            if pp_kind == "JoinedI_D_U":
+                flags += [f"-I{inc_dir}", "-DFOO=1", "-DBAR=9", "-UBAR"]
+            elif pp_kind == "SeparatedI_Isystem_Include":
+                flags += ["-I", str(inc_dir), "-isystem", str(sys_dir), "-include", str(inc_dir / "forced_inc.h")]
+            elif pp_kind == "StdAndQuote_Wp":
+                flags += ["-std=c11", "-iquote", str(inc_dir), "-Wp,-DBAZ=1"]
+            elif pp_kind == "XpreprocessorAndUndef":
+                flags += ["-Xpreprocessor", "-DBAZ=1", "-undef"]
+
+            # Ensure headers can be resolved when HeaderContent needs them
+            if hdr_kind == "UserStaticInline" and pp_kind == "None":
+                flags += [f"-I{inc_dir}"]
+            if hdr_kind == "SystemHeaderInline" and pp_kind != "SeparatedI_Isystem_Include":
+                flags += ["-isystem", str(sys_dir)]
+
+            cert_flags = []
+            if cert_st == "Certified":
+                # Build a valid certificate matching the exact flags for this case
+                pp_only, _, abi_only, _ = split_clang_flags(flags)
+                w_sha = hashlib.sha256(src_c.read_bytes()).hexdigest()
+                w_tu = compute_tu_sha256(src_c, abi_flags=abi_only, pp_flags=pp_only)
+                w_cert = {
+                    "schema_version": 3,
+                    "verifier": "ci-portable",
+                    "files": {
+                        str(src_c.resolve()): {
+                            "sha256": w_sha,
+                            "tu_sha256": w_tu,
+                            "functions": {
+                                "werr_fn": {
+                                    "status": "verified",
+                                    "param_count": 1,
+                                    "proven_classes": ["memory_safety"],
+                                    "regions": [],
+                                    "member_regions": [],
+                                    "disjoint_pairs": [],
+                                    "scalar_preconds": [],
+                                }
+                            },
+                        }
+                    },
+                }
+                w_cert_path = case_dir / "w.cert.json"
+                w_cert_path.write_text(json.dumps(w_cert, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                cert_flags = [f"--pgs-cert={w_cert_path}", "--pgs-strict"]
+
+            if mode == "CompileOnlyC":
+                out_o = case_dir / "unit.o"
+                r = run([PGS_CC, *cert_flags, "-O1", "-g", *flags, "-c", str(src_c), "-o", str(out_o)])
+                assert r.returncode == 0 and out_o.exists(), (
+                    f"PICT row {idx} {(mode, warn, pp_kind, hdr_kind, cert_st)} failed:\n{r.stderr}"
+                )
+            elif mode == "CompileAndLinkC":
+                main_c = case_dir / "main.c"
+                main_c.write_text("extern int werr_fn(int x); int main(void) { return werr_fn(1) == 3 ? 0 : 1; }\n", encoding="utf-8")
+                out_bin = str(case_dir / "app")
+                r = run([PGS_CC, *cert_flags, "-O1", *flags, str(src_c), str(main_c), "-o", out_bin])
+                assert r.returncode == 0, (
+                    f"PICT row {idx} {(mode, warn, pp_kind, hdr_kind, cert_st)} failed:\n{r.stderr}"
+                )
+                assert run([out_bin]).returncode == 0
+            elif mode == "MixedCxxLink":
+                main_cpp = case_dir / "main.cpp"
+                main_cpp.write_text('extern "C" int werr_fn(int x); int main() { return werr_fn(1) == 3 ? 0 : 1; }\n', encoding="utf-8")
+                out_bin = str(case_dir / "cpp_app")
+                r = run([PGS_CXX, *cert_flags, "-O1", *flags, str(src_c), str(main_cpp), "-o", out_bin])
+                assert r.returncode == 0, (
+                    f"PICT row {idx} {(mode, warn, pp_kind, hdr_kind, cert_st)} failed:\n{r.stderr}"
+                )
+                assert run([out_bin]).returncode == 0
+
+        # Ensure genuine unused static function in the main .c file is STILL caught under -Wall -Werror!
+        bad_c = werr_dir / "bad_unused.c"
+        bad_c.write_text(
+            "static int truly_unused_in_main_c(void) { return 42; }\n"
+            "int exported_fn(int x) { return x + 1; }\n",
+            encoding="utf-8",
+        )
+        bad_cert = werr_dir / "bad.cert.json"
+        bad_cert.write_text(
+            json.dumps({
+                "schema_version": 3,
+                "verifier": "ci-portable",
+                "files": {
+                    str(bad_c.resolve()): {
+                        "sha256": hashlib.sha256(bad_c.read_bytes()).hexdigest(),
+                        "tu_sha256": compute_tu_sha256(bad_c),
+                        "functions": {
+                            "exported_fn": {
+                                "status": "verified",
+                                "param_count": 1,
+                                "proven_classes": ["memory_safety"],
+                                "regions": [],
+                                "member_regions": [],
+                                "disjoint_pairs": [],
+                                "scalar_preconds": [],
+                            }
+                        },
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        r_bad = run([PGS_CC, f"--pgs-cert={bad_cert}", "-Wall", "-Wextra", "-Werror", "-c", str(bad_c), "-o", str(werr_dir / "bad.o")])
+        assert r_bad.returncode != 0 and "unused-function" in r_bad.stderr, (
+            f"Expected -Wunused-function for main .c static fn, got rc={r_bad.returncode}:\n{r_bad.stderr}"
+        )
+
+        # Ensure linker-only flags (-L, -F, -framework) work in certified compile+link under -Wall -Wextra -Werror
+        link_c = werr_dir / "link_unit.c"
+        link_c.write_text('#include "user_hdr.h"\nint link_fn(int x) { return user_used_inline(x); }\n', encoding="utf-8")
+        link_main = werr_dir / "link_main.c"
+        link_main.write_text("extern int link_fn(int x); int main(void) { return link_fn(1) == 3 ? 0 : 1; }\n", encoding="utf-8")
+        link_cert = werr_dir / "link.cert.json"
+        link_cert.write_text(
+            json.dumps({
+                "schema_version": 3,
+                "verifier": "ci-portable",
+                "files": {
+                    str(link_c.resolve()): {
+                        "sha256": hashlib.sha256(link_c.read_bytes()).hexdigest(),
+                        "tu_sha256": compute_tu_sha256(link_c, pp_flags=[f"-I{inc_dir}"]),
+                        "functions": {
+                            "link_fn": {
+                                "status": "verified",
+                                "param_count": 1,
+                                "proven_classes": ["memory_safety"],
+                                "regions": [],
+                                "member_regions": [],
+                                "disjoint_pairs": [],
+                                "scalar_preconds": [],
+                            }
+                        },
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        link_extra = ["-L", str(werr_dir)]
+        if sys.platform == "darwin":
+            link_extra += ["-F", "/System/Library/Frameworks", "-framework", "CoreFoundation"]
+        r_link = run([
+            PGS_CC, f"--pgs-cert={link_cert}", "--pgs-strict",
+            "-Wall", "-Wextra", "-Werror", f"-I{inc_dir}", *link_extra,
+            str(link_c), str(link_main), "-o", str(werr_dir / "link_app"),
+        ])
+        assert r_link.returncode == 0, f"Certified compile+link with -L/-framework failed:\n{r_link.stderr}"
+        assert run([str(werr_dir / "link_app")]).returncode == 0
+
+        # Ensure preprocessor #warning fails under -Werror
+        warn_c = werr_dir / "pp_warn.c"
+        warn_c.write_text("#warning pgs_test_warning\nint warn_fn(int x) { return x; }\n", encoding="utf-8")
+        r_warn = run([PGS_CC, f"--pgs-cert={link_cert}", "-Wall", "-Wextra", "-Werror", "-c", str(warn_c), "-o", str(werr_dir / "warn.o")])
+        assert r_warn.returncode != 0 and "pgs_test_warning" in r_warn.stderr, (
+            f"Expected #warning to fail under -Werror, got rc={r_warn.returncode}:\n{r_warn.stderr}"
+        )
+
+        # Ensure outdated schema_version 2 certificate is rejected with a clear regeneration diagnostic
+        old_cert = werr_dir / "old_v2.cert.json"
+        old_cert.write_text(cert_txt.replace('"schema_version": 3', '"schema_version": 2'), encoding="utf-8")
+        r_v2 = run([PGS_CC, f"--pgs-cert={old_cert}", "--pgs-strict", "-c", str(kern_c), "-o", str(werr_dir / "v2.o")])
+        assert r_v2.returncode != 0 and "outdated certificate schema_version 2" in r_v2.stderr and "regenerate with pgs-verify" in r_v2.stderr, (
+            f"Expected clear v2 regeneration error, got rc={r_v2.returncode}:\n{r_v2.stderr}"
+        )
+
+        # Ensure schema_version 3 rejects missing, null, non-string, or non-hex tu_sha256
+        for bad_label, bad_val in (("missing", None), ("null", "null"), ("int", "12345"), ("nonhex", "z" * 64)):
+            v3_bad_obj = json.loads(cert_txt)
+            fentry = v3_bad_obj["files"][str(kern_c.resolve())]
+            if bad_label == "missing":
+                fentry.pop("tu_sha256", None)
+            elif bad_label == "null":
+                fentry["tu_sha256"] = None
+            elif bad_label == "int":
+                fentry["tu_sha256"] = 12345
+            else:
+                fentry["tu_sha256"] = bad_val
+            bad_v3_path = werr_dir / f"bad_v3_{bad_label}.cert.json"
+            bad_v3_path.write_text(json.dumps(v3_bad_obj), encoding="utf-8")
+            r_v3_bad = run([PGS_CC, f"--pgs-cert={bad_v3_path}", "--pgs-strict", "-c", str(kern_c), "-o", str(werr_dir / f"v3_{bad_label}.o")])
+            assert r_v3_bad.returncode != 0 and "requires a valid 64-hex tu_sha256" in r_v3_bad.stderr, (
+                f"Expected v3 missing/invalid tu_sha256 error ({bad_label}), got rc={r_v3_bad.returncode}:\n{r_v3_bad.stderr}"
+            )
+
+        # Ensure `-include config.c` is not miscounted as an extra C translation unit
+        inc_c = werr_dir / "config.c"
+        inc_c.write_text("#define INC_C_MACRO 7\n", encoding="utf-8")
+        use_inc_c = werr_dir / "use_inc.c"
+        use_inc_c.write_text("int use_inc_fn(void) { return INC_C_MACRO; }\n", encoding="utf-8")
+        use_inc_cert = werr_dir / "use_inc.cert.json"
+        use_inc_cert.write_text(
+            json.dumps({
+                "schema_version": 3,
+                "verifier": "ci-portable",
+                "files": {
+                    str(use_inc_c.resolve()): {
+                        "sha256": hashlib.sha256(use_inc_c.read_bytes()).hexdigest(),
+                        "tu_sha256": compute_tu_sha256(use_inc_c, pp_flags=["-include", str(inc_c)]),
+                        "functions": {
+                            "use_inc_fn": {
+                                "status": "verified",
+                                "param_count": 0,
+                                "proven_classes": ["memory_safety"],
+                                "regions": [],
+                                "member_regions": [],
+                                "disjoint_pairs": [],
+                                "scalar_preconds": [],
+                            }
+                        },
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        r_inc_c = run([
+            PGS_CC, f"--pgs-cert={use_inc_cert}", "--pgs-strict",
+            "-Wall", "-Wextra", "-Werror", "-include", str(inc_c),
+            "-c", str(use_inc_c), "-o", str(werr_dir / "use_inc.o"),
+        ])
+        assert r_inc_c.returncode == 0, f"-include config.c failed:\n{r_inc_c.stderr}"
+
+        # Ensure conflicting ABI flag order (-funsigned-char -fsigned-char vs reverse) cannot reuse cert
+        abi_c = werr_dir / "abi_order.c"
+        abi_c.write_text("int is_char_signed(void) { return ((char)-1) < 0; }\n", encoding="utf-8")
+        abi_cert = werr_dir / "abi_order.cert.json"
+        abi_cert.write_text(
+            json.dumps({
+                "schema_version": 3,
+                "verifier": "ci-portable",
+                "files": {
+                    str(abi_c.resolve()): {
+                        "sha256": hashlib.sha256(abi_c.read_bytes()).hexdigest(),
+                        "tu_sha256": compute_tu_sha256(abi_c, abi_flags=["-funsigned-char", "-fsigned-char"]),
+                        "functions": {
+                            "is_char_signed": {
+                                "status": "verified",
+                                "param_count": 0,
+                                "proven_classes": ["memory_safety"],
+                                "regions": [],
+                                "member_regions": [],
+                                "disjoint_pairs": [],
+                                "scalar_preconds": [],
+                            }
+                        },
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        r_abi_ok = run([PGS_CC, f"--pgs-cert={abi_cert}", "--pgs-strict", "-funsigned-char", "-fsigned-char", "-c", str(abi_c), "-o", str(werr_dir / "abi_ok.o")])
+        assert r_abi_ok.returncode == 0, f"Matching ABI flag order failed:\n{r_abi_ok.stderr}"
+        r_abi_rev = run([PGS_CC, f"--pgs-cert={abi_cert}", "--pgs-strict", "-fsigned-char", "-funsigned-char", "-c", str(abi_c), "-o", str(werr_dir / "abi_rev.o")])
+        assert r_abi_rev.returncode != 0 and "TU SHA-256 mismatch" in r_abi_rev.stderr, (
+            f"Expected TU SHA-256 mismatch on reversed ABI flag order, got rc={r_abi_rev.returncode}:\n{r_abi_rev.stderr}"
+        )
+
+        # Ensure U+2028 vs U+2029 header string literal change is caught by TU SHA-256
+        uni_hdr = werr_dir / "uni.h"
+        uni_hdr.write_bytes(b'static const char *UNI_STR = "\xe2\x80\xa8";\n')
+        uni_c = werr_dir / "uni.c"
+        uni_c.write_text('#include "uni.h"\nchar first_byte(void) { return UNI_STR[0]; }\n', encoding="utf-8")
+        uni_cert = werr_dir / "uni.cert.json"
+        uni_cert.write_text(
+            json.dumps({
+                "schema_version": 3,
+                "verifier": "ci-portable",
+                "files": {
+                    str(uni_c.resolve()): {
+                        "sha256": hashlib.sha256(uni_c.read_bytes()).hexdigest(),
+                        "tu_sha256": compute_tu_sha256(uni_c, pp_flags=[f"-I{werr_dir}"]),
+                        "functions": {
+                            "first_byte": {
+                                "status": "verified",
+                                "param_count": 0,
+                                "proven_classes": ["memory_safety"],
+                                "regions": [],
+                                "member_regions": [],
+                                "disjoint_pairs": [],
+                                "scalar_preconds": [],
+                            }
+                        },
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        uni_hdr.write_bytes(b'static const char *UNI_STR = "\xe2\x80\xa9";\n')
+        r_uni = run([PGS_CC, f"--pgs-cert={uni_cert}", "--pgs-strict", f"-I{werr_dir}", "-c", str(uni_c), "-o", str(werr_dir / "uni.o")])
+        assert r_uni.returncode != 0 and "TU SHA-256 mismatch" in r_uni.stderr, (
+            f"Expected TU SHA-256 mismatch on U+2028->U+2029 header change, got rc={r_uni.returncode}:\n{r_uni.stderr}"
+        )
+
+        print(f"[PASS] -Wall -Wextra -Werror PICT matrix ({len(pict_rows)} cases), linker flags, #warning, schema v2 rejection, and U+2028/U+2029 checks verified")
 
     print("\nALL PORTABLE CI TESTS PASSED!")
     return 0

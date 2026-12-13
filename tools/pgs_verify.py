@@ -22,7 +22,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pgs_cli import ABI_FLAG_PREFIXES, extract_abi_flags, split_clang_flags  # noqa: E402
+from pgs_cli import (  # noqa: E402
+    ABI_FLAG_PREFIXES,
+    DEP_VALUE_FLAGS,
+    PP_VALUE_FLAGS,
+    compute_tu_sha256,
+    extract_abi_flags,
+    split_clang_flags,
+    strip_linemarkers_for_analysis,
+)
 
 IS_DARWIN = sys.platform == "darwin"
 DEFAULT_LLVM_CLANG = (
@@ -221,6 +229,33 @@ def parse_pointer_type(
     return None
 
 
+def _find_matching_brace(text: str, brace_start: int) -> int:
+    """Return index just after matching '}' for '{' at brace_start, skipping C string/char literals, or -1."""
+    n = len(text)
+    depth = 1
+    i = brace_start + 1
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        i += 1
+    return i if depth == 0 else -1
+
+
 def extract_pp_struct_defs(pp_text: str) -> Dict[str, str]:
     """Extract normalized preprocessed 'struct Name { ... }' bodies."""
     defs: Dict[str, str] = {}
@@ -228,16 +263,9 @@ def extract_pp_struct_defs(pp_text: str) -> Dict[str, str]:
     for m in pat.finditer(pp_text):
         sname = m.group(1)
         brace_start = m.end() - 1
-        depth = 1
-        i = brace_start + 1
-        while i < len(pp_text) and depth > 0:
-            if pp_text[i] == "{":
-                depth += 1
-            elif pp_text[i] == "}":
-                depth -= 1
-            i += 1
-        if depth == 0:
-            defs[sname] = normalize_c_tokens(pp_text[brace_start:i])
+        end_idx = _find_matching_brace(pp_text, brace_start)
+        if end_idx > 0:
+            defs[sname] = normalize_c_tokens(pp_text[brace_start:end_idx])
     return defs
 
 
@@ -264,18 +292,21 @@ def get_tool_fingerprint() -> str:
     return "|".join(parts)
 
 
-def preprocess_tu(src_path: Path, extra_flags: List[str], with_c2pulse: bool) -> str:
+def preprocess_tu_bytes(src_path: Path, extra_flags: List[str], with_c2pulse: bool) -> bytes:
     sdk = get_macos_sdk()
     cmd = [LLVM_CLANG]
     if sdk:
         cmd += ["-isysroot", sdk]
-    cmd += ["-E", "-P", f"-I{PAL_ROOT}/examples"]
+    pal_inc = [f"-I{PAL_ROOT}/examples"] if Path(PAL_ROOT, "examples").exists() else []
+    cmd += ["-E", *pal_inc]
     if with_c2pulse:
         cmd.append("-DC2PULSE")
     cmd += [*extra_flags, str(src_path)]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True)
     if res.returncode != 0:
-        raise RuntimeError(f"clang -E failed for {src_path}:\n{res.stderr}")
+        raise RuntimeError(
+            f"clang -E failed for {src_path}:\n{res.stderr.decode('utf-8', errors='replace')}"
+        )
     return res.stdout
 
 
@@ -307,11 +338,19 @@ def strip_pal_from_preprocessed(pp_text: str) -> str:
     return s
 
 
+_C_TOKEN_RE = re.compile(
+    r'"(?:[^"\\]|\\.)*"'
+    r"|'(?:[^'\\]|\\.)*'"
+    r"|[A-Za-z_]\w*"
+    r"|\d+(?:\.\d*)?(?:[eEpP][+-]?\d+)?[A-Za-z0-9_]*"
+    r"|<<=|>>=|\.\.\.|->|\+\+|--|<<|>>|<=|>=|==|!=|&&|\|\||[+\-*/%&|^]=|##"
+    r"|[^\s]"
+)
+
+
 def normalize_c_tokens(s: str) -> str:
-    s = re.sub(r"\s+", " ", s).strip()
-    for _ in range(2):
-        s = re.sub(r" ?([^\w ]) ?", r"\1", s)
-    return s
+    """Tokenize C code while preserving string/char literal contents and operator token boundaries."""
+    return "\x00".join(_C_TOKEN_RE.findall(s))
 
 
 def extract_pp_function_bodies(pp_text: str, fn_names: Set[str]) -> Dict[str, str]:
@@ -324,17 +363,9 @@ def extract_pp_function_bodies(pp_text: str, fn_names: Set[str]) -> Dict[str, st
         if not m:
             continue
         brace_start = m.end() - 1
-        depth = 1
-        i = brace_start + 1
-        while i < len(pp_text) and depth > 0:
-            ch = pp_text[i]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-            i += 1
-        if depth == 0:
-            bodies[fn] = normalize_c_tokens(pp_text[brace_start:i])
+        end_idx = _find_matching_brace(pp_text, brace_start)
+        if end_idx > 0:
+            bodies[fn] = normalize_c_tokens(pp_text[brace_start:end_idx])
     return bodies
 
 
@@ -624,7 +655,7 @@ def run_pal_and_fstar(
         ]
         for fn in func_names:
             pal_cmd += ["--only-function", fn]
-        # Forward -I / -D flags (both joined and separated) to pal
+        # Forward supported flags (-I, -D, -include -> --include) to pal; fail-closed on unsupported PP flags.
         idx = 0
         while idx < len(extra_flags):
             fl = extra_flags[idx]
@@ -632,9 +663,24 @@ def run_pal_and_fstar(
                 pal_cmd += [fl, extra_flags[idx + 1]]
                 idx += 2
                 continue
+            if fl == "-include" and idx + 1 < len(extra_flags):
+                pal_cmd += ["--include", extra_flags[idx + 1]]
+                idx += 2
+                continue
             if (fl.startswith("-I") and len(fl) > 2) or (fl.startswith("-D") and len(fl) > 2):
                 pal_cmd.append(fl)
-            idx += 1
+                idx += 1
+                continue
+            if fl.startswith("-include") and len(fl) > len("-include") and fl != "-include-pch":
+                pal_cmd += ["--include", fl[len("-include"):]]
+                idx += 1
+                continue
+            if fl.startswith(("-std=", "--std=")):
+                idx += 1
+                continue
+            if fl.startswith(ABI_FLAG_PREFIXES):
+                return False, f"unsupported ABI flag for PAL verification: {fl}"
+            return False, f"unsupported preprocessor flag for PAL verification: {fl}"
         pal_cmd += [str(src_path), "-o", str(pulse_dir)]
 
         pal_res = subprocess.run(pal_cmd, capture_output=True, text=True)
@@ -706,12 +752,13 @@ def verify_file(
     tool_fp = get_tool_fingerprint()
 
     # Preprocess WITHOUT C2PULSE (exact compiled TU) and WITH C2PULSE (verified TU)
-    pp_build = preprocess_tu(real_path, extra_flags, with_c2pulse=False)
+    pp_build_bytes = preprocess_tu_bytes(real_path, extra_flags, with_c2pulse=False)
+    pp_verify_bytes = preprocess_tu_bytes(real_path, extra_flags, with_c2pulse=True)
+    tu_sha = compute_tu_sha256(target_triple, abi_flags, pp_build_bytes)
+    pp_build = strip_linemarkers_for_analysis(pp_build_bytes.decode("utf-8", errors="replace"))
     pp_verify = strip_pal_from_preprocessed(
-        preprocess_tu(real_path, extra_flags, with_c2pulse=True)
+        strip_linemarkers_for_analysis(pp_verify_bytes.decode("utf-8", errors="replace"))
     )
-    tu_header = target_triple + "\n" + (" ".join(abi_flags) + "\n" if abi_flags else "")
-    tu_sha = hashlib.sha256((tu_header + pp_build).encode("utf-8")).hexdigest()
     pp_build_structs = extract_pp_struct_defs(pp_build)
     pp_verify_structs = extract_pp_struct_defs(pp_verify)
 
@@ -799,6 +846,14 @@ def verify_file(
             or pp_build_bodies[fn_name] != pp_verify_bodies[fn_name]
         ):
             mark_unverified("c2pulse_preprocessed_body_mismatch")
+            continue
+
+        if (
+            re.search(r"\b__builtin_(?:LINE|FILE|COLUMN)\b", body_text)
+            or re.search(r"\b__builtin_(?:LINE|FILE|COLUMN)\b", pp_build_bodies[fn_name])
+            or re.search(r"\b__builtin_(?:LINE|FILE|COLUMN)\b", pp_verify_bodies[fn_name])
+        ):
+            mark_unverified("source_location_builtin")
             continue
 
         if fn_name in fwd_annotated_names:
@@ -1236,7 +1291,7 @@ def main() -> int:
     idx = 0
     while idx < len(remainder):
         a = remainder[idx]
-        if a in ("-I", "-D", "-U", "-isystem", "-include", "-iquote") and idx + 1 < len(remainder):
+        if a in (*PP_VALUE_FLAGS, *DEP_VALUE_FLAGS) and idx + 1 < len(remainder):
             idx += 2
             continue
         if a.startswith("-"):
@@ -1259,7 +1314,7 @@ def main() -> int:
 
     cache_root = Path(args.cache_dir).resolve()
     cert: Dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "verifier": "pgs-verify",
         "files": {},
     }

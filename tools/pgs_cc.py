@@ -22,7 +22,14 @@ from typing import Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pgs_cli import split_clang_flags  # noqa: E402
+from pgs_cli import (  # noqa: E402
+    ALL_VALUE_FLAGS,
+    compute_tu_sha256,
+    extract_warning_flags,
+    split_clang_flags,
+    strip_link_only_flags,
+    strip_pp_only_flags,
+)
 
 IS_DARWIN = sys.platform == "darwin"
 
@@ -117,6 +124,7 @@ def preprocess_snapshot(
     src_path: Path,
     pp_flags: List[str],
     abi_flags: List[str],
+    warn_flags: List[str],
     dep_flags: List[str],
     sdk: Optional[str],
     out_i: Path,
@@ -130,9 +138,10 @@ def preprocess_snapshot(
     pal_inc = [f"-I{PAL_ROOT}/examples"] if Path(PAL_ROOT, "examples").exists() else []
     cmd += [
         "-E",
-        "-P",
         *pal_inc,
         *pp_flags,
+        *abi_flags,
+        *warn_flags,
         *snap_deps,
         str(src_path),
         "-o",
@@ -141,9 +150,9 @@ def preprocess_snapshot(
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         return res.returncode, "", res.stderr
-    pp_text = out_i.read_text(encoding="utf-8", errors="replace")
-    tu_header = target_triple + "\n" + (" ".join(abi_flags) + "\n" if abi_flags else "")
-    tu_sha = hashlib.sha256((tu_header + pp_text).encode("utf-8")).hexdigest()
+    if res.stderr:
+        sys.stderr.write(res.stderr)
+    tu_sha = compute_tu_sha256(target_triple, abi_flags, out_i.read_bytes())
     return 0, tu_sha, ""
 
 
@@ -271,6 +280,10 @@ def main() -> int:
                 emit_asm_or_ir = True
             if a == "-o" and i + 1 < len(raw_args):
                 out_file = raw_args[i + 1]
+            if a in ALL_VALUE_FLAGS and i + 1 < len(raw_args):
+                clang_args.extend([a, raw_args[i + 1]])
+                i += 2
+                continue
             if not a.startswith("-") and Path(a).exists():
                 if a.endswith(".c"):
                     c_sources.append(a)
@@ -306,6 +319,7 @@ def main() -> int:
         return subprocess.run(cmd).returncode
 
     pp_flags, dep_flags, abi_flags, clang_no_dep = split_clang_flags(clang_args)
+    warn_flags = extract_warning_flags(clang_no_dep)
 
     # Strict validation: plugin & runtime MUST exist if --pgs-strict is requested.
     plugin_ok = Path(PASS_PLUGIN).exists()
@@ -385,13 +399,14 @@ def main() -> int:
             src_real = Path(c_sources[0]).resolve()
             snap_i = td / (src_real.stem + ".i")
             rc, tu_sha, err = preprocess_snapshot(
-                src_real, pp_flags, abi_flags, dep_flags, sdk, snap_i, target_triple, out_file
+                src_real, pp_flags, abi_flags, warn_flags, dep_flags, sdk, snap_i, target_triple, out_file
             )
             if rc != 0:
                 sys.stderr.write(err)
                 return rc
+            compile_i_args = strip_pp_only_flags(clang_no_dep)
             replaced_args = [
-                str(snap_i) if a == c_sources[0] else a for a in clang_no_dep
+                str(snap_i) if a == c_sources[0] else a for a in compile_i_args
             ]
             cmd = [LLVM_CLANG]
             if sdk:
@@ -412,21 +427,25 @@ def main() -> int:
         # Case 2: Multi-file compile+link -> compile each certified .c via immutable .i -> .o
         # with its own exact TU SHA-256 and per-TU stats file, then aggregate stats & link!
         if (not compile_only) and (not emit_asm_or_ir) and plugin_ok and pgs_cert and c_sources:
-            non_source_flags: List[str] = []
-            skip_next = False
-            for a in clang_no_dep:
-                if skip_next:
-                    skip_next = False
+            raw_non_source: List[str] = []
+            idx_a = 0
+            while idx_a < len(clang_no_dep):
+                a = clang_no_dep[idx_a]
+                if a == "-o" and idx_a + 1 < len(clang_no_dep):
+                    idx_a += 2
                     continue
-                if a == "-o":
-                    skip_next = True
+                if a in ALL_VALUE_FLAGS and idx_a + 1 < len(clang_no_dep):
+                    raw_non_source.extend([a, clang_no_dep[idx_a + 1]])
+                    idx_a += 2
                     continue
                 if a in c_sources or a in cxx_sources:
+                    idx_a += 1
                     continue
-                if a.endswith(".o") or a.endswith(".a") or a.startswith("-l") or a.startswith("-Wl,"):
-                    continue
-                non_source_flags.append(a)
+                raw_non_source.append(a)
+                idx_a += 1
+            non_source_flags = strip_link_only_flags(raw_non_source)
 
+            non_source_i_flags = strip_pp_only_flags(non_source_flags)
             obj_map: Dict[str, str] = {}
             per_tu_stats: List[Path] = []
             for idx, src in enumerate(c_sources):
@@ -440,6 +459,7 @@ def main() -> int:
                         src_real,
                         pp_flags,
                         abi_flags,
+                        warn_flags,
                         dep_flags if len(c_sources) == 1 else [],
                         sdk,
                         snap_i,
@@ -458,7 +478,7 @@ def main() -> int:
                     if sdk:
                         ccmd += ["-isysroot", sdk]
                     ccmd += base_san_flags + [f"-fpass-plugin={PASS_PLUGIN}"]
-                    ccmd += non_source_flags + ["-c", str(snap_i), "-o", str(obj_out)]
+                    ccmd += non_source_i_flags + ["-c", str(snap_i), "-o", str(obj_out)]
                     cenv = build_pass_env(
                         cert=pgs_cert,
                         source_file=str(src_real),
@@ -471,7 +491,9 @@ def main() -> int:
                     ccmd = [LLVM_CLANG]
                     if sdk:
                         ccmd += ["-isysroot", sdk]
-                    ccmd += base_san_flags + [f"-I{PAL_ROOT}/examples"]
+                    ccmd += base_san_flags
+                    if Path(PAL_ROOT, "examples").exists():
+                        ccmd += [f"-I{PAL_ROOT}/examples"]
                     ccmd += non_source_flags + ["-c", src, "-o", str(obj_out)]
                     cenv = build_pass_env()
 
@@ -486,7 +508,17 @@ def main() -> int:
                 aggregate_stats(per_tu_stats, pgs_stats)
 
             # Link step (use clang++ when linking C++ objects!)
-            link_args = [obj_map.get(a, a) for a in clang_no_dep]
+            link_base = clang_no_dep if cxx_sources else strip_pp_only_flags(clang_no_dep, keep_framework=True)
+            link_args: List[str] = []
+            idx_l = 0
+            while idx_l < len(link_base):
+                a = link_base[idx_l]
+                if a in ALL_VALUE_FLAGS and idx_l + 1 < len(link_base):
+                    link_args.extend([a, link_base[idx_l + 1]])
+                    idx_l += 2
+                    continue
+                link_args.append(obj_map.get(a, a))
+                idx_l += 1
             lcmd = [compiler_bin]
             if sdk:
                 lcmd += ["-isysroot", sdk]
@@ -499,20 +531,23 @@ def main() -> int:
 
         # Fallback / plain pass-through: preserve C language mode for .c files in mixed C/C++ builds!
         if (not compile_only) and (not emit_asm_or_ir) and is_cxx and c_sources and cxx_sources:
-            non_src_flags: List[str] = []
-            skip_next = False
-            for a in clang_no_dep:
-                if skip_next:
-                    skip_next = False
+            raw_non_src: List[str] = []
+            idx_f = 0
+            while idx_f < len(clang_no_dep):
+                a = clang_no_dep[idx_f]
+                if a == "-o" and idx_f + 1 < len(clang_no_dep):
+                    idx_f += 2
                     continue
-                if a == "-o":
-                    skip_next = True
+                if a in ALL_VALUE_FLAGS and idx_f + 1 < len(clang_no_dep):
+                    raw_non_src.extend([a, clang_no_dep[idx_f + 1]])
+                    idx_f += 2
                     continue
                 if a in c_sources or a in cxx_sources:
+                    idx_f += 1
                     continue
-                if a.endswith(".o") or a.endswith(".a") or a.startswith("-l") or a.startswith("-Wl,"):
-                    continue
-                non_src_flags.append(a)
+                raw_non_src.append(a)
+                idx_f += 1
+            non_src_flags = strip_link_only_flags(raw_non_src)
             obj_map = {}
             for idx, src in enumerate(c_sources):
                 obj_out = td / f"fb_c_{idx}.o"

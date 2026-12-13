@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-13
+
+### Changed
+- **Certificate `schema_version` bumped to `3`**: `tu_sha256` now binds the exact raw bytes of the linemarker-preserving `.i` snapshot (`clang -E` without `-P`) along with ordered ABI flags, and `PgsPass` requires a valid 64-hex `tu_sha256` on v3 certificates. Existing `v0.1.0` (`schema_version: 2`) certificates are rejected with an explicit regeneration diagnostic — re-run `pgs-verify` to regenerate certificates.
+
+### Fixed
+- **`pgs-cc` / `pgs-cxx` compatibility with `-Wall -Wextra -Werror`**:
+  - Strip preprocessor-only flags (`-I`, `-D`, `-U`, `-isystem`, `-iquote`, `-idirafter`, `-include`, `-imacros`, `-iframework`, `-iprefix`, `-iwithprefix*`, `-F` on compile steps, `-Wp,*`, `-Xpreprocessor`, `-nostdinc*`, `-undef`) and linker-only flags (`-L`, `-l`, `-framework`, `-Xlinker`, `-Wl,*`, etc.) from intermediate `.i` compilation steps while preserving `-std=`/`--std=` and paired option operands, eliminating `-Werror,-Wunused-command-line-argument`.
+  - Preserve Clang preprocessor linemarkers (`# <line> "<file>" <flags>`, including system-header flag `3`) in `.i` snapshots instead of passing `-P`, eliminating spurious `-Werror,-Wunused-function` errors on `static inline` functions in user headers and system headers (such as `<arm_neon.h>`) while still catching genuine unused `static` functions in the main `.c` file.
+  - Forward warning flags (`-W*`, `-w`) to the `.i` preprocessing snapshot step so preprocessor diagnostics such as `#warning` under `-Werror` are preserved.
+- **`pgs-verify` soundness hardening**: Preserve C string/char literals and operator token boundaries during `C2PULSE` body comparison, reject functions referencing `__builtin_LINE`/`__builtin_FILE`/`__builtin_COLUMN` (including via macros), and fail closed when unsupported preprocessor or ABI flags (including `-fshort-wchar`) cannot be forwarded to PAL.
+
+### Added
+- **PICT 2-way combinatorial matrix (`models/pgs_cc_werror.pict`, `models/pgs_cc_werror.seed.tsv`)** covering `-Wall -Wextra -Werror`, preprocessor flag forms, user/system headers, and build modes, verified in `make pict` and `tests/test_ci_portable.py`.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

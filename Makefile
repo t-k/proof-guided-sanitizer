@@ -49,6 +49,8 @@ pict:
 	mkdir -p build/pict
 	pict models/pgs.pict /e:models/pgs.seed.tsv > build/pict/pgs.tsv
 	pict-check models/pgs.pict models/pgs.seed.tsv build/pict/pgs.tsv
+	pict models/pgs_cc_werror.pict /e:models/pgs_cc_werror.seed.tsv > build/pict/pgs_cc_werror.tsv
+	pict-check models/pgs_cc_werror.pict models/pgs_cc_werror.seed.tsv build/pict/pgs_cc_werror.tsv
 
 cbmc-rt:
 	PATH=/usr/bin:$$PATH cbmc -DPGS_NO_ASAN_LINK -Iruntime tests/cbmc_rt_harness.c runtime/pgs_rt.c \
