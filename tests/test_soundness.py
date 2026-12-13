@@ -425,6 +425,79 @@ def main() -> int:
         assert r_fuzz.returncode != 0 and "region-poisoned" in (r_fuzz.stderr + r_fuzz.stdout)
         print("[PASS] libFuzzer + PGS crash detection equivalence verified")
 
+        # 4m. v3: codec_kernels (ct_memeq, hex_encode with 2*len linear bound, mask_packet)
+        codec_c = str(REPO / "examples" / "codec_kernels.c")
+        codec_cert = str(td_path / "codec.cert.json")
+        assert run([PGS_VERIFY, codec_c, "-o", codec_cert]).returncode == 0
+        codec_drv = td_path / "codec_driver.c"
+        codec_drv.write_text(
+            '#include <assert.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n'
+            'extern uint8_t ct_memeq(const uint8_t *a, const uint8_t *b, size_t len);\n'
+            'extern void hex_encode(uint8_t *dst, const uint8_t *src, size_t len);\n'
+            'int main(int argc, char **argv) {\n'
+            '    uint8_t a[4] = {0xde, 0xad, 0xbe, 0xef};\n'
+            '    uint8_t b[4] = {0xde, 0xad, 0xbe, 0xef};\n'
+            '    assert(ct_memeq(a, b, 4) == 1);\n'
+            '    b[3] = 0x00;\n'
+            '    assert(ct_memeq(a, b, 4) == 0);\n'
+            '    if (argc > 1 && strcmp(argv[1], "hex_oob") == 0) {\n'
+            '        uint8_t *short_dst = (uint8_t *)malloc(7); /* needs 2*4=8 bytes! */\n'
+            '        hex_encode(short_dst, a, 4);\n'
+            '        free(short_dst);\n'
+            '        return 0;\n'
+            '    }\n'
+            '    uint8_t out[8] = {0};\n'
+            '    hex_encode(out, a, 4);\n'
+            '    assert(memcmp(out, "deadbeef", 8) == 0);\n'
+            '    return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        codec_bin = str(td_path / "codec_bin")
+        res = run([PGS_CC, f"--pgs-cert={codec_cert}", "--pgs-strict", "-O3", codec_c, str(codec_drv), "-o", codec_bin])
+        assert res.returncode == 0, f"codec build failed:\n{res.stderr}"
+        assert run([codec_bin]).returncode == 0
+        r_hex_oob = run([codec_bin, "hex_oob"])
+        assert r_hex_oob.returncode != 0 and "region-poisoned" in r_hex_oob.stderr
+        print("[PASS] codec_kernels (ct_memeq + hex_encode 2*len linear bound & OOB caught)")
+
+        # 4n. v3: Layout-changing ABI flag (-fpack-struct=1) invalidates TU SHA-256!
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={codec_cert}",
+            "--pgs-strict",
+            "-fpack-struct=1",
+            "-O2",
+            codec_c,
+            str(codec_drv),
+            "-o",
+            str(td_path / "packed_out"),
+        ])
+        assert res.returncode != 0 and "TU SHA-256 mismatch" in res.stderr
+        print("[PASS] layout-changing ABI flag (-fpack-struct=1) rejected by TU SHA-256")
+
+        # 4o. v3: #ifdef C2PULSE struct layout divergence rejected!
+        sdiv_c = td_path / "struct_div.c"
+        sdiv_c.write_text(
+            '#include <stddef.h>\n#include <stdint.h>\n#include "pal.h"\n'
+            'typedef struct BadView {\n'
+            '#ifdef C2PULSE\n'
+            '    _array uint8_t *data; size_t len;\n'
+            '#else\n'
+            '    size_t len; uint8_t *data;\n'
+            '#endif\n'
+            '} BadView;\n'
+            'void touch(BadView *v) _requires(v->data._length >= v->len) {\n'
+            '    if (v->len > 0) v->data[0] = 1;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        sdiv_cert = td_path / "sdiv.cert.json"
+        assert run([PGS_VERIFY, str(sdiv_c), "-o", str(sdiv_cert)]).returncode == 0
+        sdiv_entry = json.loads(sdiv_cert.read_text())["files"][str(sdiv_c.resolve())]["functions"]["touch"]
+        assert sdiv_entry["status"] == "unverified" and "c2pulse_struct_layout_divergence" in sdiv_entry["reason"]
+        print("[PASS] #ifdef C2PULSE struct layout divergence rejected")
+
         # 5. Missing certificate -> fallback keeps full ASan+UBSan
         missing_bin = str(td_path / "missing_out")
         res = run([

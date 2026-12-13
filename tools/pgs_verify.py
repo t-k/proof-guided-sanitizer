@@ -218,6 +218,42 @@ def parse_pointer_type(
     return None
 
 
+ABI_FLAG_PREFIXES = (
+    "-fpack-struct",
+    "-fshort-enums",
+    "-funsigned-char",
+    "-fsigned-char",
+    "-fstrict-aliasing",
+    "-fno-strict-aliasing",
+    "-m32",
+    "-m64",
+)
+
+
+def extract_abi_flags(flags: List[str]) -> List[str]:
+    return sorted(f for f in flags if f.startswith(ABI_FLAG_PREFIXES))
+
+
+def extract_pp_struct_defs(pp_text: str) -> Dict[str, str]:
+    """Extract normalized preprocessed 'struct Name { ... }' bodies."""
+    defs: Dict[str, str] = {}
+    pat = re.compile(r"\bstruct\s+([A-Za-z_]\w*)\s*\{")
+    for m in pat.finditer(pp_text):
+        sname = m.group(1)
+        brace_start = m.end() - 1
+        depth = 1
+        i = brace_start + 1
+        while i < len(pp_text) and depth > 0:
+            if pp_text[i] == "{":
+                depth += 1
+            elif pp_text[i] == "}":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            defs[sname] = normalize_c_tokens(pp_text[brace_start:i])
+    return defs
+
+
 def get_target_triple(extra_flags: List[str]) -> str:
     cmd = [LLVM_CLANG, "-dumpmachine"]
     for fl in extra_flags:
@@ -263,7 +299,7 @@ def strip_pal_from_preprocessed(pp_text: str) -> str:
     i = 0
     n = len(pp_text)
     while i < n:
-        m = re.match(r"__attribute__\s*\(\(\s*annotate\s*\(", pp_text[i:])
+        m = re.match(r"__attribute(?:__)?\s*\(\(\s*annotate\s*\(", pp_text[i:])
         if m:
             j = i + m.end()
             depth = 3  # opened (( and (
@@ -671,6 +707,7 @@ def verify_file(
     src_bytes = real_path.read_bytes()
     src_sha = sha256_file(real_path)
     target_triple = get_target_triple(extra_flags)
+    abi_flags = extract_abi_flags(extra_flags)
     tool_fp = get_tool_fingerprint()
 
     # Preprocess WITHOUT C2PULSE (exact compiled TU) and WITH C2PULSE (verified TU)
@@ -678,7 +715,10 @@ def verify_file(
     pp_verify = strip_pal_from_preprocessed(
         preprocess_tu(real_path, extra_flags, with_c2pulse=True)
     )
-    tu_sha = hashlib.sha256((target_triple + "\n" + pp_build).encode("utf-8")).hexdigest()
+    tu_header = target_triple + "\n" + (" ".join(abi_flags) + "\n" if abi_flags else "")
+    tu_sha = hashlib.sha256((tu_header + pp_build).encode("utf-8")).hexdigest()
+    pp_build_structs = extract_pp_struct_defs(pp_build)
+    pp_verify_structs = extract_pp_struct_defs(pp_verify)
 
     ast = run_clang_ast(real_path, extra_flags)
     record_layouts = dump_record_layouts(real_path, extra_flags)
@@ -824,6 +864,10 @@ def verify_file(
             }
             if ptr_info is not None:
                 is_const, elem_size, elem_align, struct_name = ptr_info
+                if struct_name is not None:
+                    if pp_build_structs.get(struct_name) != pp_verify_structs.get(struct_name):
+                        param_err = f"c2pulse_struct_layout_divergence:{struct_name}"
+                        break
                 p_entry["is_write"] = (not is_const) or p_is_mutable
                 p_entry["elem_size"] = elem_size
                 p_entry["align"] = elem_align
@@ -859,7 +903,8 @@ def verify_file(
             continue
 
         # Support MULTIPLE length constraints per array parameter (never overwrite!)
-        array_len_map: Dict[str, List[Tuple[str, int]]] = {}
+        # Each entry is (kind, val, scale_multiplier)
+        array_len_map: Dict[str, List[Tuple[str, int, int]]] = {}
         member_regions: List[Dict[str, Any]] = []
         scalar_preconds: List[Dict[str, Any]] = []
         req_err: Optional[str] = None
@@ -934,7 +979,28 @@ def verify_file(
                     member_regions.append(mc)
                     continue
 
-                # Pattern 1: p._length >= N  or  p._length == N  or  N <= p._length
+                # Pattern 1a: linear scaled length: p._length >= K * N  or  p._length >= N * K
+                m_lin = re.match(
+                    r"^([A-Za-z_]\w*)\._length\s*(>=|==)\s*(?:(\d+)\s*\*\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*\*\s*(\d+))$",
+                    conj,
+                )
+                if m_lin:
+                    arr_name = m_lin.group(1)
+                    k_str = m_lin.group(3) or m_lin.group(6)
+                    v_name = m_lin.group(4) or m_lin.group(5)
+                    k_val = int(k_str, 10)
+                    if arr_name not in param_by_name or not param_by_name[arr_name]["is_pointer"]:
+                        req_err = f"unknown_array_in_requires:{conj}"
+                        break
+                    if k_val <= 0 or v_name not in param_by_name or param_by_name[v_name]["is_pointer"]:
+                        req_err = f"unsupported_linear_length:{conj}"
+                        break
+                    array_len_map.setdefault(arr_name, []).append(
+                        ("param", param_by_name[v_name]["index"], k_val)
+                    )
+                    continue
+
+                # Pattern 1b: p._length >= N  or  p._length == N  or  N <= p._length
                 m_len1 = re.match(
                     r"^([A-Za-z_]\w*)\._length\s*(>=|==)\s*([A-Za-z_0-9]+)$", conj
                 )
@@ -951,10 +1017,10 @@ def verify_file(
                         break
                     cval = parse_int_const(rhs_tok)
                     if cval is not None and cval >= 0:
-                        array_len_map.setdefault(arr_name, []).append(("const", cval))
+                        array_len_map.setdefault(arr_name, []).append(("const", cval, 1))
                     elif rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"]:
                         array_len_map.setdefault(arr_name, []).append(
-                            ("param", param_by_name[rhs_tok]["index"])
+                            ("param", param_by_name[rhs_tok]["index"], 1)
                         )
                     else:
                         req_err = f"unsupported_length_expr:{conj}"
@@ -1040,7 +1106,7 @@ def verify_file(
                 if pname not in array_len_map:
                     reg_err = f"unbounded_array_param:{pname}"
                     break
-                for lkind, lval in array_len_map[pname]:
+                for lkind, lval, lscale in array_len_map[pname]:
                     regions.append(
                         {
                             "ptr_param": p["index"],
@@ -1048,7 +1114,7 @@ def verify_file(
                             "len_kind": lkind,
                             "len_param": lval if lkind == "param" else 0,
                             "len_const": lval if lkind == "const" else 0,
-                            "elem_size": p["elem_size"],
+                            "elem_size": p["elem_size"] * lscale,
                             "align": p["align"],
                             "is_write": p["is_write"],
                             "allow_null_when_empty": True,

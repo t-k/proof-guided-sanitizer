@@ -74,9 +74,26 @@ def load_cert_files(cert_path: Optional[str]) -> Dict[str, dict]:
         return {}
 
 
+ABI_FLAG_PREFIXES = (
+    "-fpack-struct",
+    "-fshort-enums",
+    "-funsigned-char",
+    "-fsigned-char",
+    "-fstrict-aliasing",
+    "-fno-strict-aliasing",
+    "-m32",
+    "-m64",
+)
+
+
+def extract_abi_flags(flags: List[str]) -> List[str]:
+    return sorted(f for f in flags if f.startswith(ABI_FLAG_PREFIXES))
+
+
 def preprocess_snapshot(
     src_path: Path,
     pp_flags: List[str],
+    abi_flags: List[str],
     sdk: Optional[str],
     out_i: Path,
     target_triple: str,
@@ -89,7 +106,8 @@ def preprocess_snapshot(
     if res.returncode != 0:
         return res.returncode, "", res.stderr
     pp_text = out_i.read_text(encoding="utf-8", errors="replace")
-    tu_sha = hashlib.sha256((target_triple + "\n" + pp_text).encode("utf-8")).hexdigest()
+    tu_header = target_triple + "\n" + (" ".join(abi_flags) + "\n" if abi_flags else "")
+    tu_sha = hashlib.sha256((tu_header + pp_text).encode("utf-8")).hexdigest()
     return 0, tu_sha, ""
 
 
@@ -182,6 +200,7 @@ def main() -> int:
 
     sdk = None if has_isysroot else get_macos_sdk()
     target_triple = get_target_triple(clang_args)
+    abi_flags = extract_abi_flags(clang_args)
 
     tmp_dir = tempfile.TemporaryDirectory(prefix="pgs_cc_")
     try:
@@ -235,7 +254,7 @@ def main() -> int:
             src_real = Path(c_sources[0]).resolve()
             snap_i = td / (src_real.stem + ".i")
             rc, tu_sha, err = preprocess_snapshot(
-                src_real, pp_flags, sdk, snap_i, target_triple
+                src_real, pp_flags, abi_flags, sdk, snap_i, target_triple
             )
             if rc != 0:
                 sys.stderr.write(err)
@@ -294,7 +313,7 @@ def main() -> int:
                 if is_in_cert or pgs_strict:
                     snap_i = td / f"tu_{idx}_{src_real.stem}.i"
                     rc, tu_sha, err = preprocess_snapshot(
-                        src_real, pp_flags, sdk, snap_i, target_triple
+                        src_real, pp_flags, abi_flags, sdk, snap_i, target_triple
                     )
                     if rc != 0:
                         sys.stderr.write(err)
@@ -345,7 +364,36 @@ def main() -> int:
                 print("[pgs-cc:link]", " ".join(lcmd), file=sys.stderr)
             return subprocess.run(lcmd).returncode
 
-        # Fallback / plain pass-through
+        # Fallback / plain pass-through: preserve C language mode for .c files in mixed C/C++ builds!
+        if (not compile_only) and (not emit_asm_or_ir) and is_cxx and c_sources and cxx_sources:
+            non_src_flags: List[str] = []
+            skip_next = False
+            for a in clang_args:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if a == "-o":
+                    skip_next = True
+                    continue
+                if a in c_sources or a in cxx_sources:
+                    continue
+                if a.endswith(".o") or a.endswith(".a") or a.startswith("-l") or a.startswith("-Wl,"):
+                    continue
+                non_src_flags.append(a)
+            obj_map: Dict[str, str] = {}
+            for idx, src in enumerate(c_sources):
+                obj_out = td / f"fb_c_{idx}.o"
+                ccmd = [LLVM_CLANG] + (["-isysroot", sdk] if sdk else []) + base_san_flags + [f"-I{PAL_ROOT}/examples"] + non_src_flags + ["-c", src, "-o", str(obj_out)]
+                cres = subprocess.run(ccmd)
+                if cres.returncode != 0:
+                    return cres.returncode
+                obj_map[src] = str(obj_out)
+            link_args = [obj_map.get(a, a) for a in clang_args]
+            lcmd = [LLVM_CLANGXX] + (["-isysroot", sdk] if sdk else []) + base_san_flags + link_args
+            if rt_ok:
+                lcmd.append(RT_LIB)
+            return subprocess.run(lcmd).returncode
+
         cmd = [compiler_bin]
         if sdk:
             cmd += ["-isysroot", sdk]

@@ -175,7 +175,7 @@ void __pgs_check_disjoint(const void *p1,
                           const char *p2_name) {
     pgs_status_t st = pgs_validate_disjoint_math(
         (uintptr_t)p1, c1, sz1, (uintptr_t)p2, c2, sz2);
-    if (st != PGS_OK) {
+    if (__builtin_expect(st != PGS_OK, 0)) {
         fprintf(stderr,
                 "ERROR: ProofGuidedSanitizer: %s in %s params '%s' (%p, %zu*%zu) "
                 "and '%s' (%p, %zu*%zu)\n",
@@ -185,6 +185,96 @@ void __pgs_check_disjoint(const void *p1,
                 p2_name ? p2_name : "<p2>", p2, c2, sz2);
         pgs_abort_now();
     }
+}
+
+void __pgs_check_2regions_disjoint(const void *p1,
+                                   size_t c1,
+                                   size_t sz1,
+                                   size_t al1,
+                                   int w1,
+                                   int allow_null1,
+                                   const void *p2,
+                                   size_t c2,
+                                   size_t sz2,
+                                   size_t al2,
+                                   int w2,
+                                   int allow_null2,
+                                   const char *func_name,
+                                   const char *p1_name,
+                                   const char *p2_name) {
+    size_t len1 = 0, len2 = 0;
+    pgs_status_t st1 = pgs_validate_range_math(
+        (uintptr_t)p1, c1, sz1, al1, allow_null1, &len1);
+    if (__builtin_expect(st1 != PGS_OK, 0)) {
+        fprintf(stderr,
+                "ERROR: ProofGuidedSanitizer: %s (%s) in %s param '%s' "
+                "(ptr=%p, count=%zu, elem_size=%zu, align=%zu)\n",
+                pgs_status_name(st1), w1 ? "write" : "read",
+                func_name ? func_name : "<unknown>",
+                p1_name ? p1_name : "<p1>", p1, c1, sz1, al1);
+        pgs_abort_now();
+    }
+    pgs_status_t st2 = pgs_validate_range_math(
+        (uintptr_t)p2, c2, sz2, al2, allow_null2, &len2);
+    if (__builtin_expect(st2 != PGS_OK, 0)) {
+        fprintf(stderr,
+                "ERROR: ProofGuidedSanitizer: %s (%s) in %s param '%s' "
+                "(ptr=%p, count=%zu, elem_size=%zu, align=%zu)\n",
+                pgs_status_name(st2), w2 ? "write" : "read",
+                func_name ? func_name : "<unknown>",
+                p2_name ? p2_name : "<p2>", p2, c2, sz2, al2);
+        pgs_abort_now();
+    }
+
+    if (len1 > 0 && len2 > 0) {
+        uintptr_t a1 = (uintptr_t)p1;
+        uintptr_t a2 = (uintptr_t)p2;
+        if (__builtin_expect(!(a1 + len1 <= a2 || a2 + len2 <= a1), 0)) {
+            fprintf(stderr,
+                    "ERROR: ProofGuidedSanitizer: %s in %s params '%s' (%p, %zu*%zu) "
+                    "and '%s' (%p, %zu*%zu)\n",
+                    pgs_status_name(PGS_ERR_OVERLAP),
+                    func_name ? func_name : "<unknown>",
+                    p1_name ? p1_name : "<p1>", p1, c1, sz1,
+                    p2_name ? p2_name : "<p2>", p2, c2, sz2);
+            pgs_abort_now();
+        }
+    }
+
+#ifndef PGS_NO_ASAN_LINK
+    if (len1 > 0 || len2 > 0) {
+        if (__builtin_expect(__asan_region_is_poisoned == NULL, 0)) {
+            fprintf(stderr,
+                    "ERROR: ProofGuidedSanitizer: asan-runtime-missing in %s\n",
+                    func_name ? func_name : "<unknown>");
+            pgs_abort_now();
+        }
+        if (len1 > 0) {
+            void *poisoned = __asan_region_is_poisoned((void *)p1, len1);
+            if (__builtin_expect(poisoned != NULL, 0)) {
+                fprintf(stderr,
+                        "ERROR: ProofGuidedSanitizer: %s (%s) in %s param '%s' "
+                        "at %p (base=%p, bytes=%zu)\n",
+                        pgs_status_name(PGS_ERR_POISONED), w1 ? "write" : "read",
+                        func_name ? func_name : "<unknown>",
+                        p1_name ? p1_name : "<p1>", poisoned, p1, len1);
+                pgs_abort_now();
+            }
+        }
+        if (len2 > 0) {
+            void *poisoned = __asan_region_is_poisoned((void *)p2, len2);
+            if (__builtin_expect(poisoned != NULL, 0)) {
+                fprintf(stderr,
+                        "ERROR: ProofGuidedSanitizer: %s (%s) in %s param '%s' "
+                        "at %p (base=%p, bytes=%zu)\n",
+                        pgs_status_name(PGS_ERR_POISONED), w2 ? "write" : "read",
+                        func_name ? func_name : "<unknown>",
+                        p2_name ? p2_name : "<p2>", poisoned, p2, len2);
+                pgs_abort_now();
+            }
+        }
+    }
+#endif
 }
 
 void __pgs_report_precond_violation(const char *func_name,

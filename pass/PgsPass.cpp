@@ -800,6 +800,14 @@ bool emitBoundaryWrapper(Function &WrapperF,
         "__pgs_report_precond_violation",
         FunctionType::get(VoidTy, {PtrTy, PtrTy}, false));
 
+    FunctionCallee Check2RegionsDisjointFn = M.getOrInsertFunction(
+        "__pgs_check_2regions_disjoint",
+        FunctionType::get(VoidTy,
+                          {PtrTy, SizeT, SizeT, SizeT, I32Ty, I32Ty,
+                           PtrTy, SizeT, SizeT, SizeT, I32Ty, I32Ty,
+                           PtrTy, PtrTy, PtrTy},
+                          false));
+
     // Preserve original linkage, visibility, and calling convention across deleteBody()!
     GlobalValue::LinkageTypes SavedLinkage = WrapperF.getLinkage();
     GlobalValue::VisibilityTypes SavedVis = WrapperF.getVisibility();
@@ -817,6 +825,28 @@ bool emitBoundaryWrapper(Function &WrapperF,
 
     Value *FuncNameStr = Builder.CreateGlobalString(WrapperF.getName(), ".pgs.fn");
 
+    // Fast-path fusion: 2 top-level regions + 1 disjoint pair + no member regions -> 1 call!
+    if (Cert.Regions.size() == 2 && Cert.MemberRegions.empty() &&
+        Cert.DisjointPairs.size() == 1 &&
+        Cert.DisjointPairs[0].ARegion == 0 && Cert.DisjointPairs[0].BRegion == 1) {
+        const RegionCheck &R0 = Cert.Regions[0];
+        const RegionCheck &R1 = Cert.Regions[1];
+        Value *C0 = buildRegionCount(Builder, WrapperF, R0, SizeT);
+        Value *C1 = buildRegionCount(Builder, WrapperF, R1, SizeT);
+        Value *N0 = Builder.CreateGlobalString(R0.ParamName, ".pgs.p0");
+        Value *N1 = Builder.CreateGlobalString(R1.ParamName, ".pgs.p1");
+        Builder.CreateCall(
+            Check2RegionsDisjointFn,
+            {WrapperF.getArg(R0.PtrParam), C0, ConstantInt::get(SizeT, R0.ElemSize),
+             ConstantInt::get(SizeT, R0.Align), ConstantInt::get(I32Ty, R0.IsWrite ? 1 : 0),
+             ConstantInt::get(I32Ty, R0.AllowNullWhenEmpty ? 1 : 0),
+             WrapperF.getArg(R1.PtrParam), C1, ConstantInt::get(SizeT, R1.ElemSize),
+             ConstantInt::get(SizeT, R1.Align), ConstantInt::get(I32Ty, R1.IsWrite ? 1 : 0),
+             ConstantInt::get(I32Ty, R1.AllowNullWhenEmpty ? 1 : 0),
+             FuncNameStr, N0, N1});
+        Stats.BoundaryRegionChecks += 2;
+        Stats.BoundaryDisjointChecks += 1;
+    } else {
     // 1. Region checks
     SmallVector<Value *, 8> RegionCounts;
     RegionCounts.reserve(Cert.Regions.size());
@@ -940,6 +970,7 @@ bool emitBoundaryWrapper(Function &WrapperF,
              FuncNameStr, N1, N2});
         Stats.BoundaryDisjointChecks++;
     }
+    } // end else (non-fused path)
 
     // 3. Scalar precondition checks
     for (const ScalarPrecond &SP : Cert.ScalarPreconds) {

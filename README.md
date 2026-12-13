@@ -48,7 +48,7 @@ make mutation-rt
 - **TLA+/TLC（`models/PgsPipeline.tla`）**: 証明書検証・ハッシュ照合・Fail-Closedフォールバック・境界検査・内部呼び出しの状態遷移36状態を全探索し、`NoUnsoundExecution`・`FailClosedCompile`・`ViolationAlwaysAborts`の成立を確認。
 - **CBMC + CaDiCaL / Z3（`tests/cbmc_rt_harness.c`）**: `pgs_validate_range_math`・`pgs_validate_disjoint_math`の89プロパティ全件成功。
 - **TMT-C（`make mutation-rt`）**: `runtime/pgs_rt.c`の算術検証部98変異中98撃破（100.0%）。
-- **健全性・PICTテスト（`tests/test_soundness.py`）**: Heap OOB（読/書）・Stack OOB・Heap UAF・NULL・アライメント違反・サイズ乗算オーバーフロー・重複バッファ・スカラー事前条件違反・同一TU内の未検証コードのASan/UBSanバグ・`#ifndef C2PULSE`偽装（関数内・ファイルスコープ両方）・ヘッダ改ざん・範囲外スカラー定数・複数配列長条件・`static`関数リンケージ保持・ASan欠落strict拒否・翻訳不能`_requires`・証明書改ざん（strict拒否/fallback保護）・許可リスト外の`float_cast_overflow`保持、およびPICT 38ケース全件通過。
+- **健全性・PICTテスト（`tests/test_soundness.py`）**: 全32シナリオ（Heap/Stack OOB・Heap UAF・NULL・アライメント・サイズ乗算オーバーフロー・重複バッファ・スカラー事前条件・同一TU未検証コードのASan/UBSanバグ・関数内/ファイルスコープ/構造体定義の`#ifdef C2PULSE`偽装・ヘッダ改ざん・`-fpack-struct`等のレイアウト変更ABIフラグ・範囲外スカラー定数・複数配列長・`2 * len`線形境界・`static`関数リンケージ・HMAC-SHA256署名改ざん・構造体メンバOOB/UAF/自己重複・`pgs-cxx` C++統合・libFuzzer境界OOB・許可リスト外`float_cast_overflow`保持）＋PICT 38ケース全件通過。
 - **証明対象外の前提（脅威モデル）**: ASan除去はPAL/Pulseの逐次分離論理（`pts_to`による排他所有権）に基づくため、検証済み関数実行中に別スレッドが同一領域を並行解放するデータ競合は対象外（TSanの領域）。また、証明書生成時の前処理済み翻訳単位（全ヘッダ・`-D`マクロ・ターゲットトリプルを含む`.i`スナップショット）のSHA-256で検証とコンパイルを原子的に拘束し、TOCTOUやヘッダ改ざんを防ぐ。
 
 ## 測定結果（macOS arm64 / LLVM 22 / `-O3`、7回中央値）

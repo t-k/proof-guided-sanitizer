@@ -55,6 +55,23 @@ void __pgs_check_disjoint(const void *p1,
                           const char *p1_name,
                           const char *p2_name);
 
+/* Fused fast-path for 2 regions + pairwise disjointness (1 call instead of 3). */
+void __pgs_check_2regions_disjoint(const void *p1,
+                                   size_t c1,
+                                   size_t sz1,
+                                   size_t al1,
+                                   int w1,
+                                   int allow_null1,
+                                   const void *p2,
+                                   size_t c2,
+                                   size_t sz2,
+                                   size_t al2,
+                                   int w2,
+                                   int allow_null2,
+                                   const char *func_name,
+                                   const char *p1_name,
+                                   const char *p2_name);
+
 void __pgs_report_precond_violation(const char *func_name,
                                     const char *expr_text);
 
