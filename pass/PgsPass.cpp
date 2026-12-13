@@ -1114,6 +1114,46 @@ void writeStatsJson(StringRef Path, StringRef SourcePath, const PgsStats &S) {
     OS << formatv("{0:2}\n", json::Value(std::move(Obj)));
 }
 
+static std::string sanitizeDiagnosticHint(StringRef Raw) {
+    constexpr size_t MaxHintLen = 512;
+    std::string Out;
+    Out.reserve(std::min(Raw.size(), MaxHintLen));
+    bool PrevSpace = true;
+    bool Truncated = false;
+    for (unsigned char C : Raw) {
+        if (C < 0x20 || C == 0x7F || C == ' ') {
+            if (!PrevSpace) {
+                if (Out.size() >= MaxHintLen) {
+                    Truncated = true;
+                    break;
+                }
+                Out.push_back(' ');
+                PrevSpace = true;
+            }
+        } else {
+            if (Out.size() >= MaxHintLen) {
+                Truncated = true;
+                break;
+            }
+            Out.push_back(static_cast<char>(C));
+            PrevSpace = false;
+        }
+    }
+    while (!Out.empty() && Out.back() == ' ')
+        Out.pop_back();
+    if (Truncated && Out.size() > MaxHintLen - 3) {
+        size_t Cut = MaxHintLen - 3;
+        // Back up to a valid UTF-8 codepoint boundary so multi-byte paths are never split.
+        while (Cut > 0 && (static_cast<unsigned char>(Out[Cut]) & 0xC0) == 0x80)
+            --Cut;
+        Out.resize(Cut);
+        while (!Out.empty() && Out.back() == ' ')
+            Out.pop_back();
+        Out += "...";
+    }
+    return Out;
+}
+
 class ProofGuidedSanitizerPass
     : public PassInfoMixin<ProofGuidedSanitizerPass> {
     bool IsOptAtLeastO2;
@@ -1183,6 +1223,18 @@ public:
                 std::string Msg = "TU SHA-256 mismatch for " + std::string(RealSrc) +
                                   " (expected " + FCert.TuSha256 + ", actual " +
                                   (ProvidedTuSha.empty() ? "<none>" : ProvidedTuSha) + ")";
+                std::string Hint;
+                if (ProvidedTuSha.empty()) {
+                    Hint = "compile via pgs-cc/pgs-cxx or pass PGS_TU_SHA256";
+                } else if (const char *EnvHint = std::getenv("PGS_TU_MISMATCH_HINT")) {
+                    Hint = sanitizeDiagnosticHint(EnvHint);
+                }
+                if (Hint.empty()) {
+                    Hint = "check compiler flags (-std=..., -D..., -I..., ABI flags) or "
+                           "header/source changes; pass matching flags to pgs-verify "
+                           "(e.g. pgs-verify ... -- <cflags>)";
+                }
+                Msg += "; hint: " + Hint;
                 if (StrictMode)
                     report_fatal_error(Twine("PGS: ") + Msg);
                 errs() << "PGS warning (fail-closed, keeping full ASan+UBSan): "

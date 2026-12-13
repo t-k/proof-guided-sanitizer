@@ -1,0 +1,5 @@
+# PGS verify/cc flag passthrough & TU SHA-256 mismatch hint PICT model
+VerifyMode: None, DirectStd, PassthroughCflags
+CompileStd: Default, C11, Gnu11
+ExtraDiff: None, IncludeFormOnly, DefineDiff, AbiDiff
+StrictMode: Warn, Strict

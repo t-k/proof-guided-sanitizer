@@ -766,6 +766,117 @@ def main() -> int:
             assert r_soob.returncode != 0 and ("region-poisoned" in r_soob.stderr or "misaligned-pointer" in r_soob.stderr), r_soob.stderr
             print("[PASS] PulseEquiv 2-stage certification of #ifdef C2PULSE kernels (verified + buggy rejected + OOB caught)")
 
+        # 9. PAL-annotated kernels with `-- -std=c11` match pgs-cc, while custom -isysroot / non-default -target fail closed
+        c11_cert = td_path / "kernels_c11.cert.json"
+        r_vc11 = run([PGS_VERIFY, "-o", str(c11_cert), KERNELS_C, "--", "-std=c11", "-O2", "-Wall", "-Werror"])
+        assert r_vc11.returncode == 0, f"pgs-verify -- -std=c11 failed:\n{r_vc11.stderr}"
+        c11_fns = json.loads(c11_cert.read_text(encoding="utf-8"))["files"][str(Path(KERNELS_C).resolve())]["functions"]
+        assert c11_fns["add_one_u16"]["status"] == "verified", c11_fns["add_one_u16"]
+        r_cc11 = run([
+            PGS_CC, f"--pgs-cert={c11_cert}", "--pgs-strict", "-std=c11", "-O2",
+            "-c", KERNELS_C, "-o", str(td_path / "kernels_c11.o"),
+        ])
+        assert r_cc11.returncode == 0, f"pgs-cc -std=c11 strict failed:\n{r_cc11.stderr}"
+
+        # Non-default -target and -arch must fail closed in PAL verification and reject cross-arch cert reuse
+        if sys.platform == "darwin":
+            cur_triple = run([PGS_CC, "-dumpmachine"]).stdout.strip()
+            alt_arch = "x86_64" if cur_triple.startswith(("arm64", "aarch64")) else "arm64"
+            alt_target = f"{alt_arch}-apple-darwin"
+            t_cert = td_path / "kernels_alt_target.cert.json"
+            r_vt = run([PGS_VERIFY, "-o", str(t_cert), KERNELS_C, "--", "-target", alt_target])
+            assert r_vt.returncode == 0, f"pgs-verify -target {alt_target} failed:\n{r_vt.stderr}"
+            t_fns = json.loads(t_cert.read_text(encoding="utf-8"))["files"][str(Path(KERNELS_C).resolve())]["functions"]
+            assert t_fns["add_one_u16"]["status"] == "unverified", t_fns["add_one_u16"]
+            assert "non-default target triple" in t_fns["add_one_u16"]["reason"], t_fns["add_one_u16"]
+
+            # -arch <alt_arch> must NOT accept a default-arch certificate in strict mode
+            r_arch_rej = run([
+                PGS_CC, f"--pgs-cert={c11_cert}", "--pgs-strict", "-std=c11", "-arch", alt_arch,
+                "-c", KERNELS_C, "-o", str(td_path / "kernels_alt_arch.o"),
+            ])
+            assert r_arch_rej.returncode != 0 and "TU SHA-256 mismatch" in r_arch_rej.stderr and "target triple differs" in r_arch_rej.stderr, (
+                f"Expected -arch {alt_arch} to reject host cert with target triple hint:\n{r_arch_rej.stderr}"
+            )
+
+            # Custom -isysroot (distinct path from default SDK) must fail closed in PAL verification
+            sdk_path = run(["xcrun", "--show-sdk-path"]).stdout.strip()
+            if sdk_path:
+                sdk_link = td_path / "custom_sdk"
+                sdk_link.symlink_to(sdk_path)
+                s_cert = td_path / "kernels_custom_sdk.cert.json"
+                r_vs = run([PGS_VERIFY, "-o", str(s_cert), KERNELS_C, "--", f"-isysroot{sdk_link}"])
+                assert r_vs.returncode == 0, f"pgs-verify custom -isysroot failed:\n{r_vs.stderr}"
+                s_fns = json.loads(s_cert.read_text(encoding="utf-8"))["files"][str(Path(KERNELS_C).resolve())]["functions"]
+                assert s_fns["add_one_u16"]["status"] == "unverified", s_fns["add_one_u16"]
+                assert "custom -isysroot" in s_fns["add_one_u16"]["reason"], s_fns["add_one_u16"]
+
+        # PAL-annotated functions diverging under __STRICT_ANSI__ (body, typedef width,
+        # implicit enum value, or indirect cross-enum initializer) must all fail closed under -std=c11 / --std c11
+        std_div_c = td_path / "std_div_pal.c"
+        std_div_c.write_text(
+            '#include <stdint.h>\n#include "pal.h"\n'
+            "#ifdef __STRICT_ANSI__\n"
+            "typedef uint32_t std_val_t;\n"
+            "enum { STD_BASE = 10, STD_IMPLICIT };\n"
+            "#else\n"
+            "typedef uint64_t std_val_t;\n"
+            "enum { STD_BASE = 20, STD_IMPLICIT };\n"
+            "#endif\n"
+            "enum { STD_INDIRECT = STD_BASE + 1 };\n"
+            "uint32_t _requires(n <= 100) strict_div_fn(uint32_t n) {\n"
+            "#ifdef __STRICT_ANSI__\n"
+            "    return n + 1;\n"
+            "#else\n"
+            "    return n + 2;\n"
+            "#endif\n"
+            "}\n"
+            "std_val_t _requires(n <= 100) strict_typedef_fn(std_val_t n) {\n"
+            "    return n + 1;\n"
+            "}\n"
+            "uint32_t _requires(n <= 100) strict_implicit_enum_fn(uint32_t n) {\n"
+            "    return n + (uint32_t)STD_IMPLICIT;\n"
+            "}\n"
+            "uint32_t _requires(n <= 100) strict_indirect_enum_fn(uint32_t n) {\n"
+            "    return n + (uint32_t)STD_INDIRECT;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        for std_args in (["-std=c11"], ["--std", "c11"]):
+            sd_cert = td_path / f"sd_{std_args[-1]}.json"
+            r_sd = run([PGS_VERIFY, "-o", str(sd_cert), str(std_div_c), "--", *std_args])
+            assert r_sd.returncode == 0, f"pgs-verify std_div failed:\n{r_sd.stderr}"
+            sd_fns = json.loads(sd_cert.read_text(encoding="utf-8"))["files"][str(std_div_c.resolve())]["functions"]
+            for fn_k in ("strict_div_fn", "strict_typedef_fn", "strict_implicit_enum_fn", "strict_indirect_enum_fn"):
+                assert sd_fns[fn_k]["status"] == "unverified" and sd_fns[fn_k]["reason"] == "std_preprocessor_divergence", (
+                    f"{fn_k}: {sd_fns[fn_k]}"
+                )
+
+        # Ambient compile_commands.json in source directory must fail closed (never silently hijack PAL)
+        cdb_dir = td_path / "ambient_cdb"
+        cdb_dir.mkdir()
+        cdb_src = cdb_dir / "clean.c"
+        cdb_src.write_text(
+            '#include <stdint.h>\n#include "pal.h"\n'
+            "uint32_t _requires(n <= 100) clean_inc(uint32_t n) { return n + 1; }\n",
+            encoding="utf-8",
+        )
+        (cdb_dir / "compile_commands.json").write_text(
+            json.dumps([{
+                "directory": str(cdb_dir),
+                "command": f"clang -DBROKEN_FROM_CDB=1 -c {cdb_src}",
+                "file": str(cdb_src),
+            }]),
+            encoding="utf-8",
+        )
+        cdb_cert = cdb_dir / "cdb.cert.json"
+        r_cdb = run([PGS_VERIFY, "-o", str(cdb_cert), str(cdb_src)])
+        assert r_cdb.returncode == 0, f"pgs-verify with ambient compile_commands.json failed:\n{r_cdb.stderr}"
+        cdb_fn = json.loads(cdb_cert.read_text(encoding="utf-8"))["files"][str(cdb_src.resolve())]["functions"]["clean_inc"]
+        assert cdb_fn["status"] == "unverified" and "ambient compilation database" in cdb_fn["reason"], cdb_fn
+
+        print("[PASS] PAL+F* verified with `-- -std=c11`, failed closed on compile_commands.json / -target / -arch / -isysroot / __STRICT_ANSI__")
+
     print("\nALL SOUNDNESS & PICT TESTS PASSED!")
     return 0
 

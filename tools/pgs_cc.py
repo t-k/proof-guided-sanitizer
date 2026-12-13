@@ -25,7 +25,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pgs_cli import (  # noqa: E402
     ALL_VALUE_FLAGS,
     compute_tu_sha256,
+    extract_target_and_sysroot_flags,
     extract_warning_flags,
+    format_tu_mismatch_hint,
     split_clang_flags,
     strip_lang_flags,
     strip_link_only_flags,
@@ -72,13 +74,8 @@ def get_macos_sdk() -> Optional[str]:
         return None
 
 
-def get_target_triple(clang_args: List[str]) -> str:
-    cmd = [LLVM_CLANG, "-dumpmachine"]
-    for i, fl in enumerate(clang_args):
-        if fl.startswith("--target="):
-            cmd.append(fl)
-        elif fl == "-target" and i + 1 < len(clang_args):
-            cmd += [fl, clang_args[i + 1]]
+def get_target_triple(target_flags: List[str]) -> str:
+    cmd = [LLVM_CLANG, "-dumpmachine", *target_flags]
     return subprocess.check_output(cmd, text=True).strip()
 
 
@@ -131,10 +128,13 @@ def preprocess_snapshot(
     out_i: Path,
     target_triple: str,
     out_file: Optional[str],
+    target_flags: Optional[List[str]] = None,
 ) -> Tuple[int, str, str]:
     cmd = [LLVM_CLANG]
     if sdk:
         cmd += ["-isysroot", sdk]
+    if target_flags:
+        cmd += target_flags
     snap_deps = build_dep_flags_for_snapshot(dep_flags, src_path, out_file)
     pal_inc = [f"-I{PAL_ROOT}/examples"] if Path(PAL_ROOT, "examples").exists() else []
     cmd += [
@@ -157,6 +157,32 @@ def preprocess_snapshot(
     return 0, tu_sha, ""
 
 
+def compute_tu_mismatch_hint(
+    cert_files: Dict[str, dict],
+    src_real: Path,
+    actual_tu_sha: str,
+    target_triple: str,
+    pp_flags: List[str],
+    abi_flags: List[str],
+    actual_isysroot: Optional[str] = None,
+) -> Optional[str]:
+    cert_entry = cert_files.get(str(src_real))
+    if not isinstance(cert_entry, dict):
+        return None
+    expected_tu = cert_entry.get("tu_sha256")
+    if isinstance(expected_tu, str) and expected_tu and expected_tu != actual_tu_sha:
+        try:
+            return format_tu_mismatch_hint(
+                cert_entry, target_triple, pp_flags, abi_flags, actual_isysroot=actual_isysroot
+            )
+        except Exception:
+            return (
+                "check compiler flags (-std=..., -D..., -I..., ABI flags) or header/source changes; "
+                "pass matching flags to pgs-verify (e.g. pgs-verify ... -- <cflags>)"
+            )
+    return None
+
+
 def build_pass_env(
     cert: Optional[str] = None,
     source_file: Optional[str] = None,
@@ -164,13 +190,22 @@ def build_pass_env(
     key_file: Optional[str] = None,
     stats_file: Optional[str] = None,
     strict: bool = False,
+    tu_mismatch_hint: Optional[str] = None,
 ) -> Dict[str, str]:
     """
     Pass plugin configuration via environment variables rather than -mllvm so
     libPgsPass works across LLVM 18, 19, 20, 21, 22, and 23+.
     """
     env = dict(os.environ)
-    for k in ("PGS_CERT", "PGS_SOURCE_FILE", "PGS_TU_SHA256", "PGS_KEY_FILE", "PGS_STATS", "PGS_STRICT"):
+    for k in (
+        "PGS_CERT",
+        "PGS_SOURCE_FILE",
+        "PGS_TU_SHA256",
+        "PGS_KEY_FILE",
+        "PGS_STATS",
+        "PGS_STRICT",
+        "PGS_TU_MISMATCH_HINT",
+    ):
         env.pop(k, None)
     if cert:
         env["PGS_CERT"] = cert
@@ -184,6 +219,8 @@ def build_pass_env(
         env["PGS_STATS"] = stats_file
     if strict:
         env["PGS_STRICT"] = "1"
+    if tu_mismatch_hint:
+        env["PGS_TU_MISMATCH_HINT"] = tu_mismatch_hint
     return env
 
 
@@ -270,7 +307,7 @@ def main() -> int:
         else:
             if a.startswith("-fsanitize="):
                 sanitize_values.extend(a.split("=", 1)[1].split(","))
-            if a == "-isysroot":
+            if a == "-isysroot" or (a.startswith("-isysroot") and len(a) > len("-isysroot")):
                 has_isysroot = True
             if a in ("-E", "-M", "-MM", "-fsyntax-only"):
                 preprocess_only = True
@@ -321,6 +358,14 @@ def main() -> int:
 
     pp_flags, dep_flags, abi_flags, clang_no_dep = split_clang_flags(clang_args)
     warn_flags = extract_warning_flags(clang_no_dep)
+    try:
+        target_flags, user_isysroot = extract_target_and_sysroot_flags(clang_args)
+    except ValueError as e:
+        print(f"pgs-cc error: {e}", file=sys.stderr)
+        return 1
+    if user_isysroot is not None:
+        sdk = None
+    snap_sdk = user_isysroot if user_isysroot is not None else sdk
 
     # Strict validation: plugin & runtime MUST exist if --pgs-strict is requested.
     plugin_ok = Path(PASS_PLUGIN).exists()
@@ -344,7 +389,7 @@ def main() -> int:
             return 1
         plugin_ok = False
 
-    target_triple = get_target_triple(clang_args)
+    target_triple = get_target_triple(target_flags)
 
     tmp_dir = tempfile.TemporaryDirectory(prefix="pgs_cc_")
     try:
@@ -356,14 +401,14 @@ def main() -> int:
                 str(REPO_ROOT / "tools" / "pgs_verify.py"),
                 "-o",
                 pgs_cert,
-                *pp_flags,
-                *abi_flags,
-                *c_sources,
             ]
             if pgs_key_file:
                 vcmd += ["--key-file", pgs_key_file]
             if pgs_verbose:
                 vcmd.append("-v")
+            vcmd += [*c_sources, "--", *pp_flags, *abi_flags, *target_flags]
+            if user_isysroot is not None:
+                vcmd += ["-isysroot", user_isysroot]
             vres = subprocess.run(vcmd)
             if vres.returncode != 0:
                 return vres.returncode
@@ -400,11 +445,23 @@ def main() -> int:
             src_real = Path(c_sources[0]).resolve()
             snap_i = td / (src_real.stem + ".i")
             rc, tu_sha, err = preprocess_snapshot(
-                src_real, pp_flags, abi_flags, warn_flags, dep_flags, sdk, snap_i, target_triple, out_file
+                src_real,
+                pp_flags,
+                abi_flags,
+                warn_flags,
+                dep_flags,
+                snap_sdk,
+                snap_i,
+                target_triple,
+                out_file,
+                target_flags=target_flags,
             )
             if rc != 0:
                 sys.stderr.write(err)
                 return rc
+            mismatch_hint = compute_tu_mismatch_hint(
+                cert_files, src_real, tu_sha, target_triple, pp_flags, abi_flags, actual_isysroot=snap_sdk
+            )
             compile_i_args = strip_lang_flags(strip_pp_only_flags(clang_no_dep), all_lang=True)
             replaced_args = [
                 str(snap_i) if a == c_sources[0] else a for a in compile_i_args
@@ -420,6 +477,7 @@ def main() -> int:
                 key_file=pgs_key_file,
                 stats_file=pgs_stats,
                 strict=pgs_strict,
+                tu_mismatch_hint=mismatch_hint,
             )
             if pgs_verbose:
                 print("[pgs-cc]", " ".join(cmd), file=sys.stderr)
@@ -462,14 +520,18 @@ def main() -> int:
                         abi_flags,
                         warn_flags,
                         dep_flags if len(c_sources) == 1 else [],
-                        sdk,
+                        snap_sdk,
                         snap_i,
                         target_triple,
                         out_file,
+                        target_flags=target_flags,
                     )
                     if rc != 0:
                         sys.stderr.write(err)
                         return rc
+                    mismatch_hint = compute_tu_mismatch_hint(
+                        cert_files, src_real, tu_sha, target_triple, pp_flags, abi_flags, actual_isysroot=snap_sdk
+                    )
                     st_file: Optional[str] = None
                     if pgs_stats and is_in_cert:
                         st_path = td / f"stats_{idx}.json"
@@ -487,6 +549,7 @@ def main() -> int:
                         key_file=pgs_key_file,
                         stats_file=st_file,
                         strict=pgs_strict and is_in_cert,
+                        tu_mismatch_hint=mismatch_hint,
                     )
                 else:
                     ccmd = [LLVM_CLANG]

@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-14
+
+### Added
+- **`pgs-verify` compiler-flag passthrough (`-- <cc-flags...>`)**:
+  - `pgs-verify` now accepts full Clang flag lists after `--` (e.g., `pgs-verify -o cert.json a.c -- -std=c11 -O2 -Wall -Werror -Iinc`) as well as direct flags (`-std=c11`, `--std=c11`, `--std c11`, `-I`, `-D`, `-U`, `-target`, `-arch`, `-isysroot`, ABI flags) so certificate `tu_sha256` matches `pgs-cc` without misclassifying option operands as source files. Legacy `pgs-verify -o cert.json -- a.c` syntax remains supported.
+- **Actionable TU SHA-256 mismatch diagnostic hints**:
+  - `pgs-verify` now records `pp_flags`, `abi_flags`, and `isysroot` in each `schema_version: 3` file entry (fully backward-compatible with existing v3 certificates).
+  - When `tu_sha256` mismatches at compile time, `pgs-cc` and `PgsPass` emit a sanitized `; hint: ...` diagnostic pinpointing language-standard differences (e.g., `cert=<default>, compile=-std=c11`), preprocessor flag differences (normalizing `-I dir` vs `-Idir`), ABI flag differences, target-triple / SDK differences, or source/header modifications while preserving fail-closed behavior.
+- **PICT 2-way combinatorial matrix (`models/pgs_verify_flags.pict`, `models/pgs_verify_flags.seed.tsv`)** covering `pgs-verify` flag modes, `-std=`, flag diffs, and warn/strict modes (16 rows verified in `make pict` and `tests/test_ci_portable.py`).
+
+### Fixed
+- **Soundness hardening for PAL verification under non-default compiler flags**:
+  - Fail closed (`unverified`) when `-std=` / `--std` causes Clang's preprocessed body, AST signature/typedef, struct layout, or transitive referenced `enum` declarations (including implicit and cross-enum constants) to diverge from PAL's default standard.
+  - Fail closed when a non-default `-target` / `-arch`, a custom `-isysroot`, or an ambient `compile_commands.json` / `compile_flags.txt` in ancestor directories could cause PAL to parse a different translation unit than Clang.
+  - Unified `-target` / `-arch` / `-isysroot` (including joined `-isysroot<path>`) and ABI flag extraction across `pgs-verify` and `pgs-cc` so option operands (e.g., `-I -m32`, `-I --target=...`, `-Xlinker -v`) are never misclassified and missing operands on either side of `--` fail explicitly.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

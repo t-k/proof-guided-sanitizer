@@ -8,7 +8,7 @@ preprocessor/ABI/dependency/linker flags and raw .i TU SHA-256 hashing identical
 
 import hashlib
 import re
-from typing import List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 ABI_FLAG_PREFIXES = (
     "-fpack-struct",
@@ -30,6 +30,7 @@ PP_VALUE_FLAGS = (
     "-I",
     "-D",
     "-U",
+    "--std",
     "-isystem",
     "-isystem-after",
     "-include",
@@ -112,8 +113,8 @@ _LINEMARKER_RE = re.compile(r'^# \d+ "(?:[^"\\]|\\.)*"(?: [1-4])*$')
 
 
 def extract_abi_flags(flags: List[str]) -> List[str]:
-    """Return layout/ABI-affecting flags in original command-line order (last flag wins)."""
-    return [f for f in flags if f.startswith(ABI_FLAG_PREFIXES)]
+    """Return layout/ABI-affecting flags in original command-line order (skipping option operands)."""
+    return split_clang_flags(flags)[2]
 
 
 def extract_warning_flags(flags: List[str]) -> List[str]:
@@ -183,6 +184,10 @@ def strip_pp_only_flags(args: List[str], *, keep_framework: bool = False) -> Lis
             if keep_framework:
                 out.append(a)
             i += 1
+            continue
+        if a == "--std" and i + 1 < n:
+            out.extend([a, args[i + 1]])
+            i += 2
             continue
         if a in PP_VALUE_FLAGS and i + 1 < n:
             i += 2
@@ -328,3 +333,403 @@ def split_clang_flags(
         i += 1
 
     return pp_flags, dep_flags, abi_flags, compile_no_dep
+
+
+_VERIFY_VALUE_OPTS = ("-o", "--out", "--cache-dir", "--key-file", "--pulse-equiv-root")
+_VERIFY_BOOL_OPTS = ("-v", "--verbose", "--pulse-equiv", "-h", "--help")
+_VERIFY_LONG_VALUE_OPTS = ("--out", "--cache-dir", "--key-file", "--pulse-equiv-root")
+_VERIFY_LONG_BOOL_OPTS = ("--verbose", "--pulse-equiv", "--help")
+_VERIFY_ALL_LONG_OPTS = (*_VERIFY_LONG_VALUE_OPTS, *_VERIFY_LONG_BOOL_OPTS)
+
+
+def _match_verify_long_opt(arg: str) -> Optional[str]:
+    """
+    Match a `--...` argument against pgs-verify's long options (including unambiguous
+    argparse prefix abbreviations such as `--key-f=key`).
+    Returns:
+      - "value_eq" / "value_sep" / "bool" / "ambiguous" if it targets a pgs-verify option
+      - None if it is not a pgs-verify long option
+    """
+    if not arg.startswith("--") or len(arg) <= 2:
+        return None
+    has_eq = "=" in arg
+    opt_name = arg.split("=", 1)[0]
+    matches = [opt for opt in _VERIFY_ALL_LONG_OPTS if opt.startswith(opt_name)]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        return "ambiguous"
+    matched = matches[0]
+    if matched in _VERIFY_LONG_VALUE_OPTS:
+        return "value_eq" if has_eq else "value_sep"
+    return "bool"
+
+
+def split_verify_argv(raw_argv: List[str]) -> Tuple[List[str], List[str]]:
+    """
+    Split pgs-verify argv on the first `--` separator into:
+      - pgs_argv: arguments parsed by pgs-verify (options, source files, direct clang flags)
+      - passthrough_flags: compiler flags after `--` (never treated as source files when
+        source files are already given before `--`)
+    """
+    if "--" in raw_argv:
+        idx = raw_argv.index("--")
+        return raw_argv[:idx], raw_argv[idx + 1 :]
+    return list(raw_argv), []
+
+
+def split_verify_cli_args(raw_argv: List[str]) -> Tuple[List[str], List[str], List[str]]:
+    """
+    Single-pass CLI splitter for pgs-verify returning (verify_opts, files, all_clang_flags):
+      - Recognizes pgs-verify's own options before `--` (including `-ocert.json` and
+        unambiguous argparse prefix abbreviations like `--key-f=key`) without stealing
+        operands of value-taking Clang flags (e.g. `-Xlinker -v a.c`).
+      - Validates value-taking flags on each side of `--` independently so a missing
+        operand before `--` (e.g. `-isysroot -- -Werror`) is never silently filled from
+        after `--`.
+      - Supports both the new `pgs-verify -o cert.json a.c -- <cc-flags>` syntax and the
+        legacy `pgs-verify -o cert.json -- a.c` syntax when no files appear before `--`.
+    """
+    pgs_argv, passthrough_flags = split_verify_argv(raw_argv)
+    verify_opts: List[str] = []
+    files: List[str] = []
+    pre_flags: List[str] = []
+
+    i = 0
+    n = len(pgs_argv)
+    while i < n:
+        a = pgs_argv[i]
+        if a == "-o":
+            if i + 1 < n:
+                verify_opts.extend([a, pgs_argv[i + 1]])
+                i += 2
+            else:
+                verify_opts.append(a)
+                i += 1
+            continue
+        if a.startswith("-o") and len(a) > 2:
+            verify_opts.append(a)
+            i += 1
+            continue
+        if a in ("-v", "-h"):
+            verify_opts.append(a)
+            i += 1
+            continue
+        if a.startswith("-v") and len(a) > 2:
+            rest = a[1:]
+            if all(ch == "v" for ch in rest):
+                verify_opts.append(a)
+                i += 1
+                continue
+            if rest.lstrip("v").startswith("o"):
+                after_o = rest.lstrip("v")[1:]
+                if after_o:
+                    verify_opts.append(a)
+                    i += 1
+                elif i + 1 < n:
+                    verify_opts.extend([a, pgs_argv[i + 1]])
+                    i += 2
+                else:
+                    verify_opts.append(a)
+                    i += 1
+                continue
+        long_kind = _match_verify_long_opt(a)
+        if long_kind in ("value_eq", "bool", "ambiguous"):
+            verify_opts.append(a)
+            i += 1
+            continue
+        if long_kind == "value_sep":
+            if i + 1 < n:
+                verify_opts.extend([a, pgs_argv[i + 1]])
+                i += 2
+            else:
+                verify_opts.append(a)
+                i += 1
+            continue
+        if a in ALL_VALUE_FLAGS:
+            if i + 1 >= n:
+                raise ValueError(f"missing argument after {a}")
+            pre_flags.extend([a, pgs_argv[i + 1]])
+            i += 2
+            continue
+        if a.startswith("-"):
+            pre_flags.append(a)
+            i += 1
+            continue
+        files.append(a)
+        i += 1
+
+    pass_flags: List[str] = []
+    if not files and passthrough_flags:
+        # Legacy compatibility: `pgs-verify -o cert.json -- source.c`
+        j = 0
+        m = len(passthrough_flags)
+        while j < m:
+            a = passthrough_flags[j]
+            if a in ALL_VALUE_FLAGS:
+                if j + 1 >= m:
+                    raise ValueError(f"missing argument after {a}")
+                pass_flags.extend([a, passthrough_flags[j + 1]])
+                j += 2
+                continue
+            if a.startswith("-"):
+                pass_flags.append(a)
+                j += 1
+                continue
+            files.append(a)
+            j += 1
+    else:
+        # Validate ALL value-taking flags within passthrough_flags independently.
+        j = 0
+        m = len(passthrough_flags)
+        while j < m:
+            a = passthrough_flags[j]
+            if a in ALL_VALUE_FLAGS:
+                if j + 1 >= m:
+                    raise ValueError(f"missing argument after {a}")
+                j += 2
+                continue
+            j += 1
+        pass_flags = list(passthrough_flags)
+
+    return verify_opts, files, [*pre_flags, *pass_flags]
+
+
+def extract_verify_files_and_flags(
+    pre_remainder: List[str], passthrough_flags: List[str]
+) -> Tuple[List[str], List[str]]:
+    """
+    Separate positional source files from compiler flags in pgs-verify's remainder,
+    skipping operands of all value-taking Clang flags so flag values (e.g. `-target <triple>`,
+    `-isysroot <sdk>`, `--std c11`, `-o <file>`) are never misclassified as C source files.
+    Supports both `files -- <cc-flags>` and legacy `-- files` when no files appear before `--`.
+    """
+    _, files, all_flags = split_verify_cli_args(
+        [*pre_remainder, "--", *passthrough_flags] if passthrough_flags else list(pre_remainder)
+    )
+    return files, all_flags
+
+
+def extract_target_and_sysroot_flags(flags: List[str]) -> Tuple[List[str], Optional[str]]:
+    """
+    Extract `-target <triple>`, `--target=<triple>`, `-arch <arch>` flags and the effective
+    `-isysroot <path>` (or joined `-isysroot<path>`) from a Clang argument list without
+    misinterpreting operands of other value-taking options. Raises ValueError if `-target`,
+    `-arch`, or `-isysroot` lacks its operand.
+    """
+    target_flags: List[str] = []
+    isysroot: Optional[str] = None
+    i = 0
+    n = len(flags)
+    while i < n:
+        a = flags[i]
+        if a in ("-target", "-arch"):
+            if i + 1 >= n:
+                raise ValueError(f"missing argument after {a}")
+            target_flags.extend([a, flags[i + 1]])
+            i += 2
+            continue
+        if a.startswith("--target="):
+            target_flags.append(a)
+            i += 1
+            continue
+        if a == "-isysroot":
+            if i + 1 >= n:
+                raise ValueError("missing argument after -isysroot")
+            isysroot = flags[i + 1]
+            i += 2
+            continue
+        if a.startswith("-isysroot") and len(a) > len("-isysroot"):
+            isysroot = a[len("-isysroot") :]
+            i += 1
+            continue
+        if a in ALL_VALUE_FLAGS and i + 1 < n:
+            i += 2
+            continue
+        i += 1
+    return target_flags, isysroot
+
+
+def strip_std_flags(flags: List[str]) -> List[str]:
+    """Remove `-std=...`, `--std=...`, and `--std <val>` while preserving all other flags/operands."""
+    out: List[str] = []
+    i = 0
+    n = len(flags)
+    while i < n:
+        a = flags[i]
+        if a == "--std" and i + 1 < n:
+            i += 2
+            continue
+        if a.startswith(("-std=", "--std=")):
+            i += 1
+            continue
+        if a in ALL_VALUE_FLAGS and i + 1 < n:
+            out.extend([a, flags[i + 1]])
+            i += 2
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def extract_effective_std(pp_flags: List[str]) -> Optional[str]:
+    """Return the last effective C/C++ standard flag normalized as `-std=<val>`, or None."""
+    std_val: Optional[str] = None
+    i = 0
+    n = len(pp_flags)
+    while i < n:
+        a = pp_flags[i]
+        if a == "--std" and i + 1 < n:
+            std_val = f"-std={pp_flags[i + 1]}"
+            i += 2
+            continue
+        if a.startswith("--std="):
+            std_val = f"-std={a.split('=', 1)[1]}"
+            i += 1
+            continue
+        if a.startswith("-std="):
+            std_val = a
+            i += 1
+            continue
+        if a in PP_VALUE_FLAGS and i + 1 < n:
+            i += 2
+            continue
+        i += 1
+    return std_val
+
+
+def canonicalize_pp_flags(pp_flags: List[str], *, exclude_std: bool = False) -> List[str]:
+    """
+    Normalize equivalent preprocessor flag spellings (e.g. `-I dir` vs `-Idir`,
+    `-D FOO` vs `-DFOO`, `--std c11` vs `-std=c11`) for diagnostic diffing.
+    """
+    out: List[str] = []
+    i = 0
+    n = len(pp_flags)
+    while i < n:
+        a = pp_flags[i]
+        if a == "--std" and i + 1 < n:
+            if not exclude_std:
+                out.append(f"-std={pp_flags[i + 1]}")
+            i += 2
+            continue
+        if a.startswith(("-std=", "--std=")):
+            if not exclude_std:
+                out.append(f"-std={a.split('=', 1)[1]}")
+            i += 1
+            continue
+        if a in ("-I", "-D", "-U", "-F") and i + 1 < n:
+            out.append(f"{a}{pp_flags[i + 1]}")
+            i += 2
+            continue
+        if a in PP_VALUE_FLAGS and i + 1 < n:
+            out.append(f"{a} {pp_flags[i + 1]}")
+            i += 2
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def sanitize_diagnostic_text(text: str, max_len: int = 400) -> str:
+    """Strip control/surrogate characters and bound length for safe UTF-8 single-line diagnostics."""
+    cleaned = "".join(
+        " " if (ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF) else ch
+        for ch in text
+    )
+    cleaned = cleaned.encode("utf-8", errors="ignore").decode("utf-8")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3].rstrip() + "..."
+    return cleaned
+
+
+def format_tu_mismatch_hint(
+    cert_entry: Dict[str, Any],
+    actual_triple: str,
+    actual_pp_flags: List[str],
+    actual_abi_flags: List[str],
+    actual_isysroot: Optional[str] = None,
+) -> str:
+    """
+    Build an actionable diagnostic hint explaining likely causes of a TU SHA-256 mismatch
+    between `pgs-verify` and `pgs-cc`. Used purely for diagnostics (never affects fail-closed).
+    """
+    hints: List[str] = []
+
+    cert_triple = cert_entry.get("target_triple")
+    if isinstance(cert_triple, str) and cert_triple and cert_triple != actual_triple:
+        hints.append(f"target triple differs (cert={cert_triple}, compile={actual_triple})")
+
+    if "isysroot" in cert_entry:
+        cert_sdk = cert_entry.get("isysroot")
+        if (cert_sdk is None or isinstance(cert_sdk, str)) and cert_sdk != actual_isysroot:
+            hints.append(
+                f"SDK/isysroot differs (cert={cert_sdk or '<default>'}, compile={actual_isysroot or '<default>'})"
+            )
+
+    raw_cert_pp = cert_entry.get("pp_flags")
+    raw_cert_abi = cert_entry.get("abi_flags")
+    has_cert_pp = isinstance(raw_cert_pp, list) and all(isinstance(x, str) for x in raw_cert_pp)
+    has_cert_abi = isinstance(raw_cert_abi, list) and all(isinstance(x, str) for x in raw_cert_abi)
+
+    actual_std = extract_effective_std(actual_pp_flags)
+
+    if has_cert_pp:
+        cert_std = extract_effective_std(raw_cert_pp)
+        if cert_std != actual_std:
+            cert_s = cert_std or "<default>"
+            act_s = actual_std or "<default>"
+            if actual_std:
+                advice = f"pass {actual_std} to pgs-verify (e.g. pgs-verify ... -- {actual_std})"
+            else:
+                advice = f"remove {cert_std} from pgs-verify or pass {cert_std} to pgs-cc"
+            hints.append(f"language standard differs (cert={cert_s}, compile={act_s}; {advice})")
+
+        cert_non_std = canonicalize_pp_flags(raw_cert_pp, exclude_std=True)
+        act_non_std = canonicalize_pp_flags(actual_pp_flags, exclude_std=True)
+        if cert_non_std != act_non_std:
+            cert_set = set(cert_non_std)
+            act_set = set(act_non_std)
+            only_compile = [f for f in act_non_std if f not in cert_set]
+            only_cert = [f for f in cert_non_std if f not in act_set]
+            parts: List[str] = []
+            if only_compile:
+                parts.append("only in compile: " + " ".join(only_compile[:6]))
+            if only_cert:
+                parts.append("only in cert: " + " ".join(only_cert[:6]))
+            if not parts:
+                parts.append("flag order differs")
+            hints.append("preprocessor flags differ (" + "; ".join(parts) + ")")
+    else:
+        if actual_std:
+            hints.append(
+                f"compile uses {actual_std} (certificate has no recorded flags; "
+                f"re-run pgs-verify with matching flags such as -- {actual_std})"
+            )
+
+    if has_cert_abi:
+        if raw_cert_abi != actual_abi_flags:
+            cert_a = " ".join(raw_cert_abi) if raw_cert_abi else "<none>"
+            act_a = " ".join(actual_abi_flags) if actual_abi_flags else "<none>"
+            hints.append(f"ABI flags differ (cert={cert_a}, compile={act_a})")
+    elif actual_abi_flags:
+        hints.append(
+            f"compile uses ABI flags ({' '.join(actual_abi_flags)}); "
+            "pass the same ABI flags to pgs-verify"
+        )
+
+    if not hints:
+        if has_cert_pp and has_cert_abi:
+            std_desc = actual_std or "<default>"
+            hints.append(
+                f"recorded flags match (std={std_desc}); source/header contents, "
+                "macro expansion, or compiler/SDK version changed since pgs-verify"
+            )
+        else:
+            hints.append(
+                "check compiler flags (-std=..., -D..., -I..., ABI flags) or source/header changes; "
+                "pass matching flags to pgs-verify (e.g. pgs-verify ... -- <cflags>)"
+            )
+
+    return sanitize_diagnostic_text("; ".join(hints))

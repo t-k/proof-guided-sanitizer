@@ -68,6 +68,9 @@ This builds `build/libPgsPass.dylib` (macOS) or `build/libPgsPass.so` (Linux) an
 ```sh
 ./bin/pgs-verify -v examples/kernels.c -o build/kernels.cert.json
 
+# Pass matching compiler flags (e.g. -std=c11, -I, -D, or full $CFLAGS after `--`)
+./bin/pgs-verify -o build/kernels.cert.json examples/kernels.c -- -std=c11 -O2 -Wall -Werror -Iinclude
+
 # Optional: sign the certificate with HMAC-SHA256 (writes build/kernels.cert.json.sig)
 ./bin/pgs-verify --key-file=pgs.key examples/kernels.c -o build/kernels.cert.json
 ```
@@ -120,12 +123,14 @@ Accepts all standard Clang/Clang++ flags (`-O*`, `-std=*`, `-I`, `-D`, `-U`, `-M
 
 ### `bin/pgs-verify`
 ```sh
-./bin/pgs-verify [-v] [-o <cert.json>] [--key-file <key>] [--cache-dir <dir>] [--pulse-equiv] [--pulse-equiv-root <dir>] [clang -I/-D/-U/-std=/ABI flags] <files...>
+./bin/pgs-verify [-v] [-o <cert.json>] [--key-file <key>] [--cache-dir <dir>] [--pulse-equiv] [--pulse-equiv-root <dir>] [clang -I/-D/-U/-std=/ABI flags] <files...> [-- <cc-flags...>]
 ```
+
+Compiler flags (`-std=c11`, `--std c11`, `-I`, `-D`, `-U`, `-isystem`, `-include`, `-target`, `-arch`, `-isysroot`, ABI flags, or full `$CFLAGS` after `--`) are forwarded to preprocessing so the certificate's `tu_sha256` matches `pgs-cc`. When a `tu_sha256` mismatch occurs, `pgs-cc` and `PgsPass` emit a diagnostic hint identifying language-standard, preprocessor-flag, ABI-flag, target/SDK, or source/header differences while staying fail-closed.
 
 ## Security & Threat Model
 
-- **TOCTOU & Header/Macro/ABI Integrity**: `pgs-cc` preprocesses each certified `.c` file once into an immutable linemarker-preserving `.i` snapshot, hashes `(target_triple, ordered_abi_flags, raw_i_bytes)` as `tu_sha256` (`schema_version: 3`), strips preprocessor-only and linker-only flags from intermediate `.i` compilation so `-Wall -Wextra -Werror` builds cleanly, and compiles that exact `.i` file. Modifying any header, `-D` macro, linemarker/location, or layout flag (`-fpack-struct`, `-fshort-enums`, `-fshort-wchar`, `-funsigned-char`, etc.) invalidates the certificate.
+- **TOCTOU & Header/Macro/ABI Integrity**: `pgs-cc` preprocesses each certified `.c` file once into an immutable linemarker-preserving `.i` snapshot, hashes `(target_triple, ordered_abi_flags, raw_i_bytes)` as `tu_sha256` (`schema_version: 3`), strips preprocessor-only and linker-only flags from intermediate `.i` compilation so `-Wall -Wextra -Werror` builds cleanly, and compiles that exact `.i` file. Modifying any header, `-D` macro, linemarker/location, or layout flag (`-fpack-struct`, `-fshort-enums`, `-fshort-wchar`, `-funsigned-char`, etc.) invalidates the certificate. `pgs-verify` also fails closed when `-std=` diverges from PAL's default standard (body, typedef/AST, struct layout, or referenced enums), or when non-default `-target`/`-arch`, custom `-isysroot`, or ambient `compile_commands.json` could cause PAL and Clang to analyze different translation units.
 - **Certificate Integrity**: With `--key-file`, `pgs-verify` bypasses the cache and signs the exact certificate bytes with HMAC-SHA256 (`<cert>.sig`); `PgsPass` copies the certificate into an owned buffer before verifying the HMAC and parsing JSON.
 - **Per-Site UBSan Allowlist**: Only proven check classes are elided. `__ubsan_handle_type_mismatch_v1` is inspected per call site via `TypeMismatchData.TypeCheckKind` (only load/store/member-access kinds `0, 1, 3` may be elided; C++ downcast/vptr/constructor checks `4..10` and `float_cast_overflow` are always preserved).
 - **Explicit Out-of-Scope Assumption**: Memory-safety elision follows PAL/Pulse's sequential separation logic (`pts_to` exclusive ownership). Concurrent use-after-free caused by another thread freeing a buffer mid-call is a data race and remains ThreadSanitizer's domain.

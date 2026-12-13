@@ -24,12 +24,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pgs_cli import (  # noqa: E402
     ABI_FLAG_PREFIXES,
-    DEP_VALUE_FLAGS,
-    PP_VALUE_FLAGS,
     compute_tu_sha256,
-    extract_abi_flags,
+    extract_effective_std,
+    extract_target_and_sysroot_flags,
     split_clang_flags,
+    split_verify_cli_args,
     strip_linemarkers_for_analysis,
+    strip_std_flags,
 )
 
 IS_DARWIN = sys.platform == "darwin"
@@ -142,12 +143,19 @@ def strip_qualifiers(t: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
-def dump_record_layouts(src_path: Path, extra_flags: List[str]) -> Dict[str, Dict[str, Any]]:
+def dump_record_layouts(
+    src_path: Path,
+    extra_flags: List[str],
+    target_flags: Optional[List[str]] = None,
+    isysroot: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
     """Use Clang -fdump-record-layouts to get exact sizeof, align, and field offsets for all structs."""
-    sdk = get_macos_sdk()
+    sdk = isysroot if isysroot is not None else get_macos_sdk()
     cmd = [LLVM_CLANG]
     if sdk:
         cmd += ["-isysroot", sdk]
+    if target_flags:
+        cmd += target_flags
     cmd += [
         "-S",
         "-emit-llvm",
@@ -272,11 +280,8 @@ def extract_pp_struct_defs(pp_text: str) -> Dict[str, str]:
     return defs
 
 
-def get_target_triple(extra_flags: List[str]) -> str:
-    cmd = [LLVM_CLANG, "-dumpmachine"]
-    for fl in extra_flags:
-        if fl.startswith("-target") or fl.startswith("--target="):
-            cmd.append(fl)
+def get_target_triple(target_flags: List[str]) -> str:
+    cmd = [LLVM_CLANG, "-dumpmachine", *target_flags]
     return subprocess.check_output(cmd, text=True).strip()
 
 
@@ -295,11 +300,19 @@ def get_tool_fingerprint() -> str:
     return "|".join(parts)
 
 
-def preprocess_tu_bytes(src_path: Path, extra_flags: List[str], with_c2pulse: bool) -> bytes:
-    sdk = get_macos_sdk()
+def preprocess_tu_bytes(
+    src_path: Path,
+    extra_flags: List[str],
+    with_c2pulse: bool,
+    target_flags: Optional[List[str]] = None,
+    isysroot: Optional[str] = None,
+) -> bytes:
+    sdk = isysroot if isysroot is not None else get_macos_sdk()
     cmd = [LLVM_CLANG]
     if sdk:
         cmd += ["-isysroot", sdk]
+    if target_flags:
+        cmd += target_flags
     pal_inc = [f"-I{PAL_ROOT}/examples"] if Path(PAL_ROOT, "examples").exists() else []
     cmd += ["-E", *pal_inc]
     if with_c2pulse:
@@ -571,12 +584,18 @@ def check_c2pulse_divergence(fn_text: str) -> bool:
 
 
 def run_clang_ast(
-    src_path: Path, extra_flags: List[str], with_c2pulse: bool = True
+    src_path: Path,
+    extra_flags: List[str],
+    with_c2pulse: bool = True,
+    target_flags: Optional[List[str]] = None,
+    isysroot: Optional[str] = None,
 ) -> Dict[str, Any]:
-    sdk = get_macos_sdk()
+    sdk = isysroot if isysroot is not None else get_macos_sdk()
     cmd = [LLVM_CLANG]
     if sdk:
         cmd += ["-isysroot", sdk]
+    if target_flags:
+        cmd += target_flags
     pal_inc = [f"-I{PAL_ROOT}/examples"] if Path(PAL_ROOT, "examples").exists() else []
     cmd += [
         "-fsyntax-only",
@@ -626,12 +645,21 @@ def run_pal_and_fstar(
     tu_sha: str,
     tool_fp: str,
     use_cache: bool = True,
+    target_triple: str = "",
+    default_triple: str = "",
+    isysroot: Optional[str] = None,
+    default_sdk: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Runs `pal --portable --only-function ...` and `fstar.exe --report_assumes error`
     on the given function(s). Uses content-addressed cache keyed by TU SHA-256 + tool versions
     (bypassed when issuing HMAC-signed certificates).
     """
+    if target_triple and default_triple and target_triple != default_triple:
+        return False, f"unsupported non-default target triple for PAL verification: {target_triple}"
+    if isysroot is not None and isysroot != default_sdk:
+        return False, f"unsupported custom -isysroot for PAL verification: {isysroot}"
+
     key_input = json.dumps(
         {
             "tu_sha": tu_sha,
@@ -639,6 +667,8 @@ def run_pal_and_fstar(
             "funcs": sorted(func_names),
             "flags": extra_flags,
             "pal_root": PAL_ROOT,
+            "target_triple": target_triple,
+            "isysroot": isysroot,
         },
         sort_keys=True,
     )
@@ -650,6 +680,13 @@ def run_pal_and_fstar(
     cache_root.mkdir(parents=True, exist_ok=True)
     fstar_cache = cache_root / "fstar_cache"
     fstar_cache.mkdir(parents=True, exist_ok=True)
+
+    # Fail-closed if an ambient compile_commands.json / compile_flags.txt exists in src_path's
+    # ancestor directories, because PAL's CompilationDatabase::autoDetectFromSource would
+    # silently override flags. Otherwise pass src_path directly to preserve exact #include <...> / "..." order.
+    for anc in (src_path.parent, *src_path.parent.parents):
+        if (anc / "compile_commands.json").exists() or (anc / "compile_flags.txt").exists():
+            return False, f"ambient compilation database in {anc} prevents deterministic PAL verification"
 
     with tempfile.TemporaryDirectory(prefix="pgs_verify_") as td:
         pulse_dir = Path(td) / "pulse"
@@ -683,6 +720,9 @@ def run_pal_and_fstar(
             if fl.startswith("-include") and len(fl) > len("-include") and fl != "-include-pch":
                 pal_cmd += ["--include", fl[len("-include"):]]
                 idx += 1
+                continue
+            if fl == "--std" and idx + 1 < len(extra_flags):
+                idx += 2
                 continue
             if fl.startswith(("-std=", "--std=")):
                 idx += 1
@@ -834,6 +874,94 @@ def run_pulse_equiv_check(
     return False, f"pulse_equiv_rejected:{verdict if isinstance(verdict, str) and verdict else f'rc={res.returncode}'}", None
 
 
+_AST_IGNORE_KEYS = {"id", "loc", "range", "previousDecl", "mangledName", "isReferenced", "isUsed"}
+
+
+def _canonicalize_ast_node(node: Any) -> Any:
+    """Strip source locations and per-invocation pointer IDs while keeping all types, ops, and values."""
+    if isinstance(node, dict):
+        return {
+            k: _canonicalize_ast_node(v)
+            for k, v in sorted(node.items())
+            if k not in _AST_IGNORE_KEYS and not k.endswith("Id")
+        }
+    if isinstance(node, list):
+        return [_canonicalize_ast_node(item) for item in node]
+    return node
+
+
+def _collect_referenced_enum_consts(node: Any, out: Set[str]) -> None:
+    """Collect all EnumConstantDecl names referenced via DeclRefExpr within an AST subtree."""
+    if isinstance(node, dict):
+        if node.get("kind") == "DeclRefExpr":
+            ref = node.get("referencedDecl", {})
+            if isinstance(ref, dict) and ref.get("kind") == "EnumConstantDecl" and ref.get("name"):
+                out.add(ref["name"])
+        for v in node.values():
+            _collect_referenced_enum_consts(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_referenced_enum_consts(item, out)
+
+
+def _collect_ast_func_decls_and_enums(
+    ast: Dict[str, Any], real_path: Path
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Collect canonicalized FunctionDecl ASTs in `real_path` and a map from each EnumConstantDecl
+    name to its enclosing canonicalized EnumDecl AST (capturing implicit values and sibling order).
+    """
+    fn_asts: Dict[str, Any] = {}
+    enum_decl_by_const: Dict[str, Any] = {}
+    current_file = str(real_path)
+    for decl in ast.get("inner", []):
+        loc = decl.get("loc", {})
+        if "file" in loc:
+            current_file = str(Path(loc["file"]).resolve())
+        elif "expansionLoc" in loc and "file" in loc["expansionLoc"]:
+            current_file = str(Path(loc["expansionLoc"]["file"]).resolve())
+        kind = decl.get("kind")
+        if kind == "EnumDecl":
+            canon_enum = _canonicalize_ast_node(decl)
+            for child in decl.get("inner", []):
+                if child.get("kind") == "EnumConstantDecl" and child.get("name"):
+                    enum_decl_by_const[child["name"]] = canon_enum
+        elif kind == "FunctionDecl" and current_file == str(real_path):
+            inner = decl.get("inner", [])
+            fn_name = decl.get("name", "")
+            if fn_name and not fn_name.startswith("__") and any(c.get("kind") == "CompoundStmt" for c in inner):
+                fn_asts[fn_name] = _canonicalize_ast_node(decl)
+    return fn_asts, enum_decl_by_const
+
+
+def _enum_closure_matches(
+    fn_ast: Any,
+    verify_enums: Dict[str, Any],
+    default_enums: Dict[str, Any],
+) -> bool:
+    """
+    Compare the transitive closure of enclosing EnumDecls referenced by `fn_ast`,
+    catching implicit enum value shifts and cross-enum constant initializers.
+    """
+    pending: Set[str] = set()
+    _collect_referenced_enum_consts(fn_ast, pending)
+    visited: Set[str] = set()
+    while pending:
+        cname = pending.pop()
+        if cname in visited:
+            continue
+        visited.add(cname)
+        v_decl = verify_enums.get(cname)
+        d_decl = default_enums.get(cname)
+        if v_decl != d_decl:
+            return False
+        if v_decl is not None:
+            nested: Set[str] = set()
+            _collect_referenced_enum_consts(v_decl, nested)
+            pending.update(nested - visited)
+    return True
+
+
 def verify_file(
     src_path: Path,
     extra_flags: List[str],
@@ -842,17 +970,33 @@ def verify_file(
     use_cache: bool = True,
     use_pulse_equiv: bool = False,
     pulse_equiv_root: str = PULSE_EQUIV_ROOT,
+    pp_flags: Optional[List[str]] = None,
+    abi_flags: Optional[List[str]] = None,
+    target_flags: Optional[List[str]] = None,
+    isysroot: Optional[str] = None,
 ) -> Dict[str, Any]:
     real_path = src_path.resolve()
     src_bytes = real_path.read_bytes()
     src_sha = sha256_file(real_path)
-    target_triple = get_target_triple(extra_flags)
-    abi_flags = extract_abi_flags(extra_flags)
+    t_flags = list(target_flags or [])
+    default_triple = get_target_triple([])
+    target_triple = get_target_triple(t_flags) if t_flags else default_triple
+    default_sdk = get_macos_sdk()
+    effective_sdk = isysroot if isysroot is not None else default_sdk
+    if pp_flags is None or abi_flags is None:
+        split_pp, _, split_abi, _ = split_clang_flags(extra_flags)
+        rec_pp_flags = split_pp if pp_flags is None else list(pp_flags)
+        rec_abi_flags = split_abi if abi_flags is None else list(abi_flags)
+    else:
+        rec_pp_flags = list(pp_flags)
+        rec_abi_flags = list(abi_flags)
     tool_fp = get_tool_fingerprint()
 
     # Preprocess WITHOUT C2PULSE (exact compiled TU) first
-    pp_build_bytes = preprocess_tu_bytes(real_path, extra_flags, with_c2pulse=False)
-    tu_sha = compute_tu_sha256(target_triple, abi_flags, pp_build_bytes)
+    pp_build_bytes = preprocess_tu_bytes(
+        real_path, extra_flags, with_c2pulse=False, target_flags=t_flags, isysroot=isysroot
+    )
+    tu_sha = compute_tu_sha256(target_triple, rec_abi_flags, pp_build_bytes)
     pp_build = strip_linemarkers_for_analysis(pp_build_bytes.decode("utf-8", errors="replace"))
     pp_build_structs = extract_pp_struct_defs(pp_build)
 
@@ -860,11 +1004,17 @@ def verify_file(
     # parse under -DC2PULSE while parsing cleanly without -DC2PULSE, fail-closed with an
     # unverified certificate instead of crashing --pgs-auto-verify builds.
     try:
-        pp_verify_bytes = preprocess_tu_bytes(real_path, extra_flags, with_c2pulse=True)
-        ast = run_clang_ast(real_path, extra_flags, with_c2pulse=True)
+        pp_verify_bytes = preprocess_tu_bytes(
+            real_path, extra_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
+        )
+        ast = run_clang_ast(
+            real_path, extra_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
+        )
     except RuntimeError:
         # Confirm the TU is valid C without -DC2PULSE; if not, propagate the real syntax error.
-        run_clang_ast(real_path, extra_flags, with_c2pulse=False)
+        run_clang_ast(
+            real_path, extra_flags, with_c2pulse=False, target_flags=t_flags, isysroot=isysroot
+        )
         if verbose:
             print(
                 f"  [UNVERIFIED-TU] {real_path}: -DC2PULSE AST parse failed "
@@ -874,6 +1024,10 @@ def verify_file(
         return {
             "sha256": src_sha,
             "tu_sha256": tu_sha,
+            "target_triple": target_triple,
+            "isysroot": effective_sdk,
+            "pp_flags": rec_pp_flags,
+            "abi_flags": rec_abi_flags,
             "functions": {},
         }
 
@@ -884,7 +1038,39 @@ def verify_file(
     )
     pp_verify_structs = extract_pp_struct_defs(pp_verify)
 
-    record_layouts = dump_record_layouts(real_path, extra_flags)
+    # PAL does not accept -std=...; when a language standard flag is active, also preprocess
+    # and dump the Clang AST with the default standard (matching what PAL parses) so any
+    # __STRICT_ANSI__ / __STDC_VERSION__ divergence in function bodies, signatures, typedefs,
+    # enum constants, or struct layouts fails closed.
+    has_explicit_std = extract_effective_std(rec_pp_flags) is not None
+    pal_default_failed = False
+    pp_pal_default_text: Optional[str] = None
+    pp_pal_default_structs: Dict[str, str] = {}
+    pal_default_fn_asts: Dict[str, Any] = {}
+    pal_default_enum_asts: Dict[str, Any] = {}
+    verify_fn_asts, verify_enum_asts = _collect_ast_func_decls_and_enums(ast, real_path)
+    if has_explicit_std:
+        pal_default_flags = strip_std_flags(extra_flags)
+        try:
+            pp_pal_def_bytes = preprocess_tu_bytes(
+                real_path, pal_default_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
+            )
+            pp_pal_default_text = strip_pal_from_preprocessed(
+                strip_linemarkers_for_analysis(pp_pal_def_bytes.decode("utf-8", errors="replace"))
+            )
+            pp_pal_default_structs = extract_pp_struct_defs(pp_pal_default_text)
+            pal_default_ast = run_clang_ast(
+                real_path, pal_default_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
+            )
+            pal_default_fn_asts, pal_default_enum_asts = _collect_ast_func_decls_and_enums(
+                pal_default_ast, real_path
+            )
+        except RuntimeError:
+            pal_default_failed = True
+
+    record_layouts = dump_record_layouts(
+        real_path, extra_flags, target_flags=t_flags, isysroot=isysroot
+    )
 
     # Collect all defined function names and check for separate forward declarations with AnnotateAttr
     defined_names: Set[str] = set()
@@ -913,6 +1099,11 @@ def verify_file(
 
     pp_build_bodies = extract_pp_function_bodies(pp_build, defined_names)
     pp_verify_bodies = extract_pp_function_bodies(pp_verify, defined_names)
+    pp_pal_default_bodies = (
+        extract_pp_function_bodies(pp_pal_default_text, defined_names)
+        if pp_pal_default_text is not None
+        else {}
+    )
 
     # First pass: analyze every FunctionDecl defined in this file
     candidates: Dict[str, Dict[str, Any]] = {}
@@ -970,6 +1161,23 @@ def verify_file(
                 )
                 continue
             needs_pulse_equiv.add(fn_name)
+
+        if has_explicit_std:
+            if pal_default_failed:
+                mark_unverified("std_default_preprocess_failed")
+                continue
+            if (
+                fn_name not in pp_pal_default_bodies
+                or pp_verify_bodies.get(fn_name) != pp_pal_default_bodies[fn_name]
+                or fn_name not in pal_default_fn_asts
+                or verify_fn_asts.get(fn_name) != pal_default_fn_asts[fn_name]
+            ):
+                mark_unverified("std_preprocessor_divergence")
+                continue
+            # Compare transitive closure of enclosing EnumDecls referenced by this function
+            if not _enum_closure_matches(verify_fn_asts[fn_name], verify_enum_asts, pal_default_enum_asts):
+                mark_unverified("std_preprocessor_divergence")
+                continue
 
         if (
             re.search(r"\b__builtin_(?:LINE|FILE|COLUMN)\b", body_text)
@@ -1040,6 +1248,9 @@ def verify_file(
                 if struct_name is not None:
                     if pp_build_structs.get(struct_name) != pp_verify_structs.get(struct_name):
                         param_err = f"c2pulse_struct_layout_divergence:{struct_name}"
+                        break
+                    if has_explicit_std and pp_verify_structs.get(struct_name) != pp_pal_default_structs.get(struct_name):
+                        param_err = f"std_struct_layout_divergence:{struct_name}"
                         break
                 p_entry["is_write"] = (not is_const) or p_is_mutable
                 p_entry["elem_size"] = elem_size
@@ -1365,7 +1576,17 @@ def verify_file(
             continue
 
         ok, detail = run_pal_and_fstar(
-            real_path, sorted(closure), extra_flags, cache_root, pal_cache_tu_key, tool_fp, use_cache=use_cache
+            real_path,
+            sorted(closure),
+            extra_flags,
+            cache_root,
+            pal_cache_tu_key,
+            tool_fp,
+            use_cache=use_cache,
+            target_triple=target_triple,
+            default_triple=default_triple,
+            isysroot=isysroot,
+            default_sdk=default_sdk,
         )
         if not ok:
             results[fn_name] = {"status": "unverified", "reason": detail}
@@ -1377,7 +1598,9 @@ def verify_file(
         if fn_name in needs_pulse_equiv:
             try:
                 post_verify_sha = hashlib.sha256(
-                    preprocess_tu_bytes(real_path, extra_flags, with_c2pulse=True)
+                    preprocess_tu_bytes(
+                        real_path, extra_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
+                    )
                 ).hexdigest()
             except RuntimeError:
                 post_verify_sha = ""
@@ -1448,6 +1671,9 @@ def verify_file(
         "sha256": src_sha,
         "tu_sha256": tu_sha,
         "target_triple": target_triple,
+        "isysroot": effective_sdk,
+        "pp_flags": rec_pp_flags,
+        "abi_flags": rec_abi_flags,
         "tool_fingerprint": tool_fp,
         "functions": results,
     }
@@ -1455,7 +1681,13 @@ def verify_file(
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Verify C files with PAL+F* and emit a Proof-Guided Sanitizer certificate."
+        description="Verify C files with PAL+F* and emit a Proof-Guided Sanitizer certificate.",
+        epilog=(
+            "Clang preprocessing/language/ABI flags (-std=c11, --std c11, -I, -D, -U, -isystem, "
+            "-include, -target, -isysroot, -fpack-struct=..., etc.) may be passed directly or "
+            "after `--` (e.g. `pgs-verify -o cert.json a.c -- $CFLAGS`) so the certificate's "
+            "TU SHA-256 matches `pgs-cc`."
+        ),
     )
     ap.add_argument("-o", "--out", required=True, help="Output certificate JSON path")
     ap.add_argument("--cache-dir", default=".pgs-cache", help="Verification cache directory")
@@ -1475,23 +1707,18 @@ def main() -> int:
         help="Path to pulse-equiv checkout (default: $PULSE_EQUIV_ROOT or ~/work/pulse-equiv)",
     )
     ap.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
-    args, remainder = ap.parse_known_args()
 
-    # Use shared CLI classifier so -I dir, -Idir, -D X, -DX, -U X, -std=c11, -isystem, ABI flags all work!
-    pp_flags, _dep_flags, abi_flags, non_dep = split_clang_flags(remainder)
-    files: List[str] = []
-    # Collect positional source files from remainder (excluding flag values consumed by pp_flags)
-    idx = 0
-    while idx < len(remainder):
-        a = remainder[idx]
-        if a in (*PP_VALUE_FLAGS, *DEP_VALUE_FLAGS) and idx + 1 < len(remainder):
-            idx += 2
-            continue
-        if a.startswith("-"):
-            idx += 1
-            continue
-        files.append(a)
-        idx += 1
+    try:
+        verify_opts, files, all_clang_flags = split_verify_cli_args(sys.argv[1:])
+    except ValueError as e:
+        ap.error(str(e))
+    args = ap.parse_args(verify_opts)
+
+    pp_flags, _dep_flags, abi_flags, _non_dep = split_clang_flags(all_clang_flags)
+    try:
+        target_flags, isysroot = extract_target_and_sysroot_flags(all_clang_flags)
+    except ValueError as e:
+        ap.error(str(e))
 
     if not files:
         ap.error("at least one C source file is required")
@@ -1526,6 +1753,10 @@ def main() -> int:
             use_cache=use_cache,
             use_pulse_equiv=args.pulse_equiv,
             pulse_equiv_root=args.pulse_equiv_root,
+            pp_flags=pp_flags,
+            abi_flags=abi_flags,
+            target_flags=target_flags,
+            isysroot=isysroot,
         )
 
     out_path = Path(args.out)

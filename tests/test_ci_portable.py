@@ -19,11 +19,21 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 PGS_CC = str(REPO / "bin" / "pgs-cc")
 PGS_CXX = str(REPO / "bin" / "pgs-cxx")
+PGS_VERIFY = str(REPO / "bin" / "pgs-verify")
 sys.path.insert(0, str(REPO / "tools"))
 from pgs_cli import (  # noqa: E402
+    canonicalize_pp_flags,
     compute_tu_sha256 as cli_compute_tu_sha256,
+    extract_abi_flags,
+    extract_effective_std,
+    extract_target_and_sysroot_flags,
+    extract_verify_files_and_flags,
     extract_warning_flags,
+    format_tu_mismatch_hint,
+    sanitize_diagnostic_text,
     split_clang_flags,
+    split_verify_argv,
+    split_verify_cli_args,
     strip_linemarkers_for_analysis,
     strip_link_only_flags,
     strip_pp_only_flags,
@@ -753,6 +763,310 @@ def main() -> int:
         ])
         assert r_xc_obj.returncode == 0, f"-x c compile-only failed:\n{r_xc_obj.stderr}"
         print("[PASS] -x c stripped cleanly from .i compilation and link steps")
+
+        # 11. pgs-verify compiler flag passthrough (-- <cc-flags>, -std=..., --std <val>, -target)
+        #     and TU SHA-256 mismatch diagnostic hints (O21, O22)
+        vf_dir = td_path / "verify_flags"
+        vf_inc = vf_dir / "inc"
+        vf_inc.mkdir(parents=True)
+        (vf_inc / "probe.h").write_text("#define PROBE_HDR_VAL 7\n", encoding="utf-8")
+        vf_c = vf_dir / "std_probe.c"
+        vf_c.write_text(
+            '#include "probe.h"\n'
+            "int std_probe_fn(int x) {\n"
+            "#ifdef __STRICT_ANSI__\n"
+            "    int base = 100;\n"
+            "#else\n"
+            "    int base = 200;\n"
+            "#endif\n"
+            "#ifdef PGS_EXTRA_FLAG\n"
+            "    base += 1;\n"
+            "#endif\n"
+            "    return x + base + PROBE_HDR_VAL;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        # 11a. -- <cc-flags> passthrough with value-taking flags (-o, -target, -Xclang, -L) and --std c11
+        triple = run([PGS_CC, "-dumpmachine"]).stdout.strip()
+        cert_dd = vf_dir / "cert_dd.json"
+        r_vdd = run([
+            PGS_VERIFY, "-o", str(cert_dd), str(vf_c), "--",
+            "--std", "c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-o", "ignored_out.o",
+            "-target", triple, "-I", str(vf_inc),
+        ])
+        assert r_vdd.returncode == 0, f"pgs-verify -- passthrough failed:\n{r_vdd.stderr}"
+        dd_data = json.loads(cert_dd.read_text(encoding="utf-8"))
+        dd_entry = dd_data["files"][str(vf_c.resolve())]
+        assert "pp_flags" in dd_entry and "abi_flags" in dd_entry, (
+            f"Expected pp_flags and abi_flags recorded in cert entry: {dd_entry}"
+        )
+        r_cdd = run([
+            PGS_CC, f"--pgs-cert={cert_dd}", "--pgs-strict",
+            "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            f"-I{vf_inc}", "-c", str(vf_c), "-o", str(vf_dir / "std_probe_dd.o"),
+        ])
+        assert r_cdd.returncode == 0 and "TU SHA-256 mismatch" not in r_cdd.stderr, (
+            f"pgs-cc strict compile failed after pgs-verify -- passthrough:\n{r_cdd.stderr}"
+        )
+
+        # 11b. PICT 2-way matrix (16 rows from models/pgs_verify_flags.pict + seed)
+        vf_pict_rows = [
+            ("None", "Default", "None", "Warn"),
+            ("None", "C11", "None", "Warn"),
+            ("None", "C11", "None", "Strict"),
+            ("DirectStd", "C11", "IncludeFormOnly", "Strict"),
+            ("PassthroughCflags", "C11", "IncludeFormOnly", "Strict"),
+            ("DirectStd", "Default", "None", "Warn"),
+            ("PassthroughCflags", "C11", "DefineDiff", "Strict"),
+            ("PassthroughCflags", "C11", "AbiDiff", "Strict"),
+            ("None", "Gnu11", "DefineDiff", "Warn"),
+            ("DirectStd", "Default", "DefineDiff", "Strict"),
+            ("PassthroughCflags", "Default", "AbiDiff", "Warn"),
+            ("None", "Gnu11", "AbiDiff", "Strict"),
+            ("None", "Default", "IncludeFormOnly", "Warn"),
+            ("DirectStd", "Gnu11", "AbiDiff", "Warn"),
+            ("PassthroughCflags", "Gnu11", "IncludeFormOnly", "Warn"),
+            ("PassthroughCflags", "Gnu11", "None", "Strict"),
+        ]
+        vf_pict_tsv = REPO / "build" / "pict" / "pgs_verify_flags.tsv"
+        if vf_pict_tsv.exists():
+            vf_lines = [
+                tuple(ln.strip().split("\t"))
+                for ln in vf_pict_tsv.read_text(encoding="utf-8").splitlines()[1:]
+                if ln.strip()
+            ]
+            assert vf_lines == vf_pict_rows, "Embedded PICT rows drifted from build/pict/pgs_verify_flags.tsv"
+
+        std_map = {"Default": [], "C11": ["-std=c11"], "Gnu11": ["-std=gnu11"]}
+        for idx, (vmode, cstd, ediff, smode) in enumerate(vf_pict_rows):
+            cert_i = vf_dir / f"vf_pict_{idx}.json"
+            v_cmd = [PGS_VERIFY, "-o", str(cert_i)]
+            v_inc = ["-I", str(vf_inc)] if ediff == "IncludeFormOnly" else [f"-I{vf_inc}"]
+            if vmode == "None":
+                v_cmd += [*v_inc, str(vf_c)]
+                cert_std_effective = "Default"
+            elif vmode == "DirectStd":
+                # For CompileStd=Default, intentionally verify with -std=c11 to exercise cert=-std=c11 vs compile=<default>
+                v_std = ["-std=c11"] if cstd == "Default" else std_map[cstd]
+                v_cmd += [*v_std, *v_inc, str(vf_c)]
+                cert_std_effective = "C11" if cstd == "Default" else cstd
+            else:
+                v_std = std_map[cstd]
+                v_cmd += [str(vf_c), "--", *v_std, "-O2", "-Wall", "-Wextra", "-Werror", *v_inc]
+                cert_std_effective = cstd
+
+            rv = run(v_cmd)
+            assert rv.returncode == 0, f"vf PICT case {idx} pgs-verify failed:\n{rv.stderr}"
+
+            c_cmd = [PGS_CC, f"--pgs-cert={cert_i}"]
+            if smode == "Strict":
+                c_cmd.append("--pgs-strict")
+            c_cmd += [*std_map[cstd], "-O2", "-Wall", "-Wextra", "-Werror", f"-I{vf_inc}"]
+            if ediff == "DefineDiff":
+                c_cmd.append("-DPGS_EXTRA_FLAG=1")
+            elif ediff == "AbiDiff":
+                c_cmd.append("-funsigned-char")
+            c_cmd += ["-c", str(vf_c), "-o", str(vf_dir / f"vf_pict_{idx}.o")]
+            rc = run(c_cmd)
+
+            std_differs = (cert_std_effective == "C11") != (cstd == "C11")
+            expect_mismatch = std_differs or ediff in ("DefineDiff", "AbiDiff")
+            if not expect_mismatch:
+                assert rc.returncode == 0 and "TU SHA-256 mismatch" not in rc.stderr, (
+                    f"vf PICT case {idx} ({vmode},{cstd},{ediff},{smode}) unexpected mismatch:\n{rc.stderr}"
+                )
+            else:
+                if smode == "Strict":
+                    assert rc.returncode != 0, (
+                        f"vf PICT case {idx} ({vmode},{cstd},{ediff},{smode}) expected strict failure"
+                    )
+                else:
+                    assert rc.returncode == 0 and "PGS warning" in rc.stderr, (
+                        f"vf PICT case {idx} ({vmode},{cstd},{ediff},{smode}) expected warning:\n{rc.stderr}"
+                    )
+                assert "TU SHA-256 mismatch" in rc.stderr and "hint:" in rc.stderr, (
+                    f"vf PICT case {idx} missing hint in stderr:\n{rc.stderr}"
+                )
+                if std_differs:
+                    assert "language standard differs" in rc.stderr, (
+                        f"vf PICT case {idx} missing language standard hint:\n{rc.stderr}"
+                    )
+                if ediff == "DefineDiff":
+                    assert "preprocessor flags differ" in rc.stderr and "-DPGS_EXTRA_FLAG=1" in rc.stderr, (
+                        f"vf PICT case {idx} missing preprocessor flag hint:\n{rc.stderr}"
+                    )
+                if ediff == "AbiDiff":
+                    assert "ABI flags differ" in rc.stderr and "-funsigned-char" in rc.stderr, (
+                        f"vf PICT case {idx} missing ABI flag hint:\n{rc.stderr}"
+                    )
+
+        # 11c. Matching flags but modified header -> hint reports recorded flags match + source/header change
+        (vf_inc / "probe.h").write_text("#define PROBE_HDR_VAL 8\n", encoding="utf-8")
+        r_hdr_diff = run([
+            PGS_CC, f"--pgs-cert={cert_dd}", "--pgs-strict",
+            "-std=c11", "-O2", f"-I{vf_inc}", "-c", str(vf_c), "-o", str(vf_dir / "hdr_diff.o"),
+        ])
+        assert r_hdr_diff.returncode != 0 and "TU SHA-256 mismatch" in r_hdr_diff.stderr
+        assert "recorded flags match" in r_hdr_diff.stderr and "source/header" in r_hdr_diff.stderr, (
+            f"Expected source/header change hint, got:\n{r_hdr_diff.stderr}"
+        )
+        (vf_inc / "probe.h").write_text("#define PROBE_HDR_VAL 7\n", encoding="utf-8")
+
+        # 11d. Legacy v3 cert without pp_flags/abi_flags still emits actionable -std=c11 hint
+        legacy_cert = vf_dir / "legacy_v3.json"
+        legacy_data = json.loads(cert_dd.read_text(encoding="utf-8"))
+        legacy_entry = legacy_data["files"][str(vf_c.resolve())]
+        legacy_entry.pop("pp_flags", None)
+        legacy_entry.pop("abi_flags", None)
+        legacy_entry["tu_sha256"] = "0" * 64
+        legacy_cert.write_text(json.dumps(legacy_data), encoding="utf-8")
+        r_legacy = run([
+            PGS_CC, f"--pgs-cert={legacy_cert}", "--pgs-strict",
+            "-std=c11", f"-I{vf_inc}", "-c", str(vf_c), "-o", str(vf_dir / "legacy.o"),
+        ])
+        assert r_legacy.returncode != 0 and "hint:" in r_legacy.stderr and "-std=c11" in r_legacy.stderr, (
+            f"Expected legacy fallback -std=c11 hint, got:\n{r_legacy.stderr}"
+        )
+
+        # 11e. Unit edge-case checks for pgs_cli helpers & diagnostic sanitization
+        assert split_verify_argv(["-o", "c.json", "a.c", "--", "-std=c11", "-o", "x.o"]) == (
+            ["-o", "c.json", "a.c"],
+            ["-std=c11", "-o", "x.o"],
+        )
+        assert split_verify_argv(["-o", "c.json", "a.c"]) == (["-o", "c.json", "a.c"], [])
+        v_opts, v_files, v_flags = split_verify_cli_args(
+            ["-o", "c.json", "-Xlinker", "-v", str(vf_c)]
+        )
+        assert v_opts == ["-o", "c.json"] and v_files == [str(vf_c)] and v_flags == ["-Xlinker", "-v"]
+        assert extract_abi_flags(["-I", "-m32", "-funsigned-char"]) == ["-funsigned-char"]
+        ef_files, ef_flags = extract_verify_files_and_flags(
+            ["-I", "inc", "-target", "x86_64-linux-gnu", "a.c", "-isysroot", "/sdk"],
+            ["-std=c11", "-o", "ignored.o", "not_a_file_token"],
+        )
+        assert ef_files == ["a.c"]
+        assert "-target" in ef_flags and "-std=c11" in ef_flags
+        t_fl, sysr = extract_target_and_sysroot_flags(
+            ["-I", "-target", "-I", "--target=bogus", "-target", "arm64-apple-darwin", "-arch", "x86_64", "-isysroot/sdk/joined", "--target=x86_64-linux-gnu"]
+        )
+        assert t_fl == ["-target", "arm64-apple-darwin", "-arch", "x86_64", "--target=x86_64-linux-gnu"]
+        assert sysr == "/sdk/joined"
+        for missing_flag in (["-target"], ["-arch"], ["-isysroot"]):
+            try:
+                extract_target_and_sysroot_flags(missing_flag)
+                raise AssertionError(f"Expected ValueError for {missing_flag}")
+            except ValueError:
+                pass
+        # Missing operand before `--` must NOT steal flag after `--`
+        try:
+            split_verify_cli_args(["-o", "c.json", "a.c", "-isysroot", "--", "-Werror"])
+            raise AssertionError("Expected ValueError for missing -isysroot operand before --")
+        except ValueError:
+            pass
+        assert extract_effective_std(["-std=c99", "--std", "c11"]) == "-std=c11"
+        assert extract_effective_std(["--std=gnu17"]) == "-std=gnu17"
+        assert extract_effective_std(["-I", "--std"]) is None
+        assert canonicalize_pp_flags(["-I", "dir", "-D", "X=1", "--std", "c11"]) == ["-Idir", "-DX=1", "-std=c11"]
+        assert canonicalize_pp_flags(["-I", "dir", "-std=c11"], exclude_std=True) == ["-Idir"]
+        assert strip_pp_only_flags(["--std", "c11", "-I", "inc", "-O2"]) == ["--std", "c11", "-O2"]
+        assert "\n" not in sanitize_diagnostic_text("line1\n\x1b[31mred\r\tline2")
+        assert sanitize_diagnostic_text("bad\ud800surrogate").encode("utf-8") == b"bad surrogate"
+        assert len(sanitize_diagnostic_text("a" * 500, max_len=40)) == 40
+        hint_triple = format_tu_mismatch_hint(
+            {"target_triple": "x86_64-unknown-linux-gnu", "pp_flags": [], "abi_flags": []},
+            "arm64-apple-darwin",
+            [],
+            [],
+        )
+        assert "target triple differs" in hint_triple
+        hint_sdk = format_tu_mismatch_hint(
+            {"target_triple": "arm64-apple-darwin", "isysroot": "/sdk/a", "pp_flags": [], "abi_flags": []},
+            "arm64-apple-darwin",
+            [],
+            [],
+            actual_isysroot="/sdk/b",
+        )
+        assert "SDK/isysroot differs" in hint_sdk
+
+        # 11f. Legacy `pgs-verify -o cert.json -- source.c`, `-ocert.json`, `--key-f=key`,
+        #      `pgs-cc --std c11`, missing-value errors, std_preprocessor_divergence, and lone-surrogate resilience
+        cert_leg_dd = vf_dir / "cert_legacy_dd.json"
+        r_leg_dd = run([PGS_VERIFY, "-o", str(cert_leg_dd), f"-I{vf_inc}", "--", str(vf_c)])
+        assert r_leg_dd.returncode == 0, f"Legacy `-- source.c` failed:\n{r_leg_dd.stderr}"
+        # Joined -o<path> and argparse prefix abbreviation --key-f=<key> must sign the certificate
+        vf_key = vf_dir / "vf.key"
+        vf_key.write_text("pgs-test-hmac-secret\n", encoding="utf-8")
+        cert_joined_o = vf_dir / "cert_joined_o.json"
+        r_jo = run([PGS_VERIFY, f"-o{cert_joined_o}", f"--key-f={vf_key}", f"-I{vf_inc}", str(vf_c)])
+        assert r_jo.returncode == 0 and cert_joined_o.exists() and Path(str(cert_joined_o) + ".sig").exists(), (
+            f"Joined -o / --key-f= failed:\n{r_jo.stderr}"
+        )
+        # __STRICT_ANSI__ divergence under -std=c11 must be flagged as std_preprocessor_divergence
+        assert dd_entry["functions"]["std_probe_fn"]["status"] == "unverified"
+        assert dd_entry["functions"]["std_probe_fn"]["reason"] == "std_preprocessor_divergence", (
+            f"Expected std_preprocessor_divergence, got: {dd_entry['functions']['std_probe_fn']}"
+        )
+        r_std_sep = run([
+            PGS_CC, f"--pgs-cert={cert_dd}", "--pgs-strict",
+            "--std", "c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            f"-I{vf_inc}", "-c", str(vf_c), "-o", str(vf_dir / "std_sep.o"),
+        ])
+        assert r_std_sep.returncode == 0 and "TU SHA-256 mismatch" not in r_std_sep.stderr, (
+            f"pgs-cc --std c11 failed:\n{r_std_sep.stderr}"
+        )
+        assert run([PGS_VERIFY, "-o", str(vf_dir / "bad_t.json"), str(vf_c), "--", "-target"]).returncode != 0
+        assert run([PGS_VERIFY, "-o", str(vf_dir / "bad_s.json"), str(vf_c), "-isysroot", "--", "-Werror"]).returncode != 0
+        for missing_after_dd in ("-I", "--std", "-include", "-o"):
+            assert run([PGS_VERIFY, "-o", str(vf_dir / "bad_dd.json"), str(vf_c), "--", missing_after_dd]).returncode != 0, (
+                f"Expected missing argument error for -- {missing_after_dd}"
+            )
+        assert run([PGS_CC, "-isysroot"]).returncode != 0
+        assert run([PGS_CC, "-arch"]).returncode != 0
+
+        # Short combined flags `-vv` and `-vo<path>` remain compatible with argparse
+        cert_vo = vf_dir / "cert_vo.json"
+        r_vo = run([PGS_VERIFY, "-vv", f"-vo{cert_vo}", f"-I{vf_inc}", str(vf_c)])
+        assert r_vo.returncode == 0 and cert_vo.exists() and "[pgs-verify]" in r_vo.stderr, (
+            f"-vv -vo<path> failed:\n{r_vo.stderr}"
+        )
+
+        # UTF-8 multi-byte boundary truncation in PgsPass sanitizeDiagnosticHint
+        plugin_ext = "dylib" if sys.platform == "darwin" else "so"
+        plugin_path = str(REPO / "build" / f"libPgsPass.{plugin_ext}")
+        utf8_hint = "あ" * 200  # 600 bytes > 512 byte cap
+        utf8_env = dict(os.environ)
+        utf8_env["PGS_CERT"] = str(cert_dd)
+        utf8_env["PGS_SOURCE_FILE"] = str(vf_c.resolve())
+        utf8_env["PGS_TU_SHA256"] = "0" * 64
+        utf8_env["PGS_TU_MISMATCH_HINT"] = utf8_hint
+        r_utf8 = subprocess.run(
+            [os.environ.get("PGS_CLANG", "clang"), *( ["-isysroot", run(["xcrun", "--show-sdk-path"]).stdout.strip()] if sys.platform == "darwin" else [] ),
+             "-fsanitize=address,undefined", f"-fpass-plugin={plugin_path}", f"-I{vf_inc}",
+             "-c", str(vf_c), "-o", str(vf_dir / "utf8_hint.o")],
+            capture_output=True,
+            env=utf8_env,
+        )
+        decoded_err = r_utf8.stderr.decode("utf-8", errors="strict")
+        assert "TU SHA-256 mismatch" in decoded_err and "..." in decoded_err, decoded_err
+
+        surr_cert = vf_dir / "surrogate_cert.json"
+        surr_cert.write_text(
+            '{"schema_version": 3, "verifier": "test", "files": {'
+            f'"{vf_c.resolve()}": {{"sha256": "{hashlib.sha256(vf_c.read_bytes()).hexdigest()}", '
+            '"tu_sha256": "' + ("0" * 64) + '", '
+            '"pp_flags": ["-DBAD=\\ud800"], "abi_flags": [], "functions": {}}}}',
+            encoding="utf-8",
+        )
+        r_surr = run([
+            PGS_CC, f"--pgs-cert={surr_cert}", "-std=c11", f"-I{vf_inc}",
+            "-c", str(vf_c), "-o", str(vf_dir / "surr.o"),
+        ])
+        assert r_surr.returncode == 0 and "PGS warning" in r_surr.stderr and "TU SHA-256 mismatch" in r_surr.stderr, (
+            f"Warning mode must survive lone surrogate in cert metadata:\n{r_surr.stderr}"
+        )
+
+        print(f"[PASS] pgs-verify flag passthrough, PICT matrix ({len(vf_pict_rows)} cases), and TU SHA-256 mismatch hints verified")
 
     print("\nALL PORTABLE CI TESTS PASSED!")
     return 0
