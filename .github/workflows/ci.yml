@@ -20,16 +20,18 @@ jobs:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
-      - name: Install LLVM/Clang, CBMC, and CaDiCaL
+      - name: Install LLVM/Clang, CBMC, and Z3
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm-dev cbmc cadical
+          sudo apt-get install -y clang llvm-dev cbmc z3
       - name: Build and run portable CI test suite
         run: |
           make test-ci
       - name: Verify runtime boundary arithmetic with CBMC
         run: |
-          make cbmc-rt
+          cbmc -DPGS_NO_ASAN_LINK -Iruntime tests/cbmc_rt_harness.c runtime/pgs_rt.c \
+            --function cbmc_check_rt --unsigned-overflow-check --signed-overflow-check \
+            --pointer-check --bounds-check --z3
 
   macos:
     runs-on: macos-latest
