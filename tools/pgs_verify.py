@@ -21,6 +21,9 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pgs_cli import ABI_FLAG_PREFIXES, extract_abi_flags, split_clang_flags  # noqa: E402
+
 IS_DARWIN = sys.platform == "darwin"
 DEFAULT_LLVM_CLANG = (
     "/opt/homebrew/opt/llvm@22/bin/clang"
@@ -216,22 +219,6 @@ def parse_pointer_type(
                 rl = record_layouts[sname]
                 return (is_const, rl["sizeof"], rl["align"], sname)
     return None
-
-
-ABI_FLAG_PREFIXES = (
-    "-fpack-struct",
-    "-fshort-enums",
-    "-funsigned-char",
-    "-fsigned-char",
-    "-fstrict-aliasing",
-    "-fno-strict-aliasing",
-    "-m32",
-    "-m64",
-)
-
-
-def extract_abi_flags(flags: List[str]) -> List[str]:
-    return sorted(f for f in flags if f.startswith(ABI_FLAG_PREFIXES))
 
 
 def extract_pp_struct_defs(pp_text: str) -> Dict[str, str]:
@@ -637,9 +624,17 @@ def run_pal_and_fstar(
         ]
         for fn in func_names:
             pal_cmd += ["--only-function", fn]
-        for fl in extra_flags:
-            if fl.startswith("-I") or fl.startswith("-D"):
+        # Forward -I / -D flags (both joined and separated) to pal
+        idx = 0
+        while idx < len(extra_flags):
+            fl = extra_flags[idx]
+            if fl in ("-I", "-D") and idx + 1 < len(extra_flags):
+                pal_cmd += [fl, extra_flags[idx + 1]]
+                idx += 2
+                continue
+            if (fl.startswith("-I") and len(fl) > 2) or (fl.startswith("-D") and len(fl) > 2):
                 pal_cmd.append(fl)
+            idx += 1
         pal_cmd += [str(src_path), "-o", str(pulse_dir)]
 
         pal_res = subprocess.run(pal_cmd, capture_output=True, text=True)
@@ -1224,20 +1219,36 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="Verify C files with PAL+F* and emit a Proof-Guided Sanitizer certificate."
     )
-    ap.add_argument("files", nargs="+", help="C source files to verify")
     ap.add_argument("-o", "--out", required=True, help="Output certificate JSON path")
-    ap.add_argument("-I", action="append", default=[], dest="includes", help="Include dirs")
-    ap.add_argument("-D", action="append", default=[], dest="defines", help="Preprocessor defines")
     ap.add_argument("--cache-dir", default=".pgs-cache", help="Verification cache directory")
-    ap.add_argument("--key-file", default=os.environ.get("PGS_KEY_FILE", ""), help="Optional HMAC-SHA256 key file to sign <out>.sig")
+    ap.add_argument(
+        "--key-file",
+        default=os.environ.get("PGS_KEY_FILE", ""),
+        help="Optional HMAC-SHA256 key file to sign <out>.sig",
+    )
     ap.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
-    args = ap.parse_args()
+    args, remainder = ap.parse_known_args()
 
-    extra_flags: List[str] = []
-    for inc in args.includes:
-        extra_flags.append(f"-I{inc}")
-    for d in args.defines:
-        extra_flags.append(f"-D{d}")
+    # Use shared CLI classifier so -I dir, -Idir, -D X, -DX, -U X, -std=c11, -isystem, ABI flags all work!
+    pp_flags, _dep_flags, abi_flags, non_dep = split_clang_flags(remainder)
+    files: List[str] = []
+    # Collect positional source files from remainder (excluding flag values consumed by pp_flags)
+    idx = 0
+    while idx < len(remainder):
+        a = remainder[idx]
+        if a in ("-I", "-D", "-U", "-isystem", "-include", "-iquote") and idx + 1 < len(remainder):
+            idx += 2
+            continue
+        if a.startswith("-"):
+            idx += 1
+            continue
+        files.append(a)
+        idx += 1
+
+    if not files:
+        ap.error("at least one C source file is required")
+
+    extra_flags: List[str] = [*pp_flags, *abi_flags]
 
     key_bytes: Optional[bytes] = None
     if args.key_file:
@@ -1255,7 +1266,7 @@ def main() -> int:
 
     # Bypass cache when issuing HMAC-signed certificates so signatures only attest live runs.
     use_cache = key_bytes is None
-    for f in args.files:
+    for f in files:
         p = Path(f).resolve()
         if args.verbose:
             print(f"[pgs-verify] analyzing {p}", file=sys.stderr)

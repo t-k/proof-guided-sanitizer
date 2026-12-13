@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-pgs-cc: Drop-in Clang driver for Proof-Guided Sanitizer (ASan + UBSan replacement).
+pgs-cc / pgs-cxx: Drop-in Clang driver for Proof-Guided Sanitizer (ASan + UBSan replacement).
 
 Binds each certified .c translation unit to an immutable preprocessed (.i) snapshot
-and its SHA-256 (including target triple, headers, and -D defines) to prevent TOCTOU
-and macro/header drift between pgs-verify and compilation.
+and its SHA-256 (including target triple, ABI/layout flags, headers, and -D defines)
+to prevent TOCTOU and macro/header drift between pgs-verify and compilation.
+Preserves Clang -E preprocessing, -MMD/-MD/-MF dependency files, separated -I/-D/-U
+flags, and multi-TU --pgs-stats aggregation.
 """
 
 import hashlib
@@ -19,8 +21,15 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pgs_cli import split_clang_flags  # noqa: E402
+
 IS_DARWIN = sys.platform == "darwin"
-DEFAULT_LLVM_BIN = "/opt/homebrew/opt/llvm@22/bin" if IS_DARWIN and Path("/opt/homebrew/opt/llvm@22/bin/clang").exists() else ""
+DEFAULT_LLVM_BIN = (
+    "/opt/homebrew/opt/llvm@22/bin"
+    if IS_DARWIN and Path("/opt/homebrew/opt/llvm@22/bin/clang").exists()
+    else ""
+)
 LLVM_CLANG = os.environ.get(
     "PGS_CLANG",
     f"{DEFAULT_LLVM_BIN}/clang" if DEFAULT_LLVM_BIN else (shutil.which("clang") or "clang"),
@@ -30,13 +39,15 @@ LLVM_CLANGXX = os.environ.get(
     f"{DEFAULT_LLVM_BIN}/clang++" if DEFAULT_LLVM_BIN else (shutil.which("clang++") or "clang++"),
 )
 PLUGIN_EXT = "dylib" if IS_DARWIN else "so"
-PASS_PLUGIN = os.environ.get("PGS_PASS_PLUGIN", str(REPO_ROOT / "build" / f"libPgsPass.{PLUGIN_EXT}"))
+PASS_PLUGIN = os.environ.get(
+    "PGS_PASS_PLUGIN", str(REPO_ROOT / "build" / f"libPgsPass.{PLUGIN_EXT}")
+)
 RT_LIB = os.environ.get("PGS_RT_LIB", str(REPO_ROOT / "build" / "libpgs_rt.a"))
 PAL_ROOT = os.environ.get("PAL_ROOT", os.path.expanduser("~/.local/share/toolchains/pal"))
 
 
 def get_macos_sdk() -> Optional[str]:
-    if sys.platform != "darwin":
+    if not IS_DARWIN:
         return None
     try:
         out = subprocess.check_output(
@@ -74,34 +85,52 @@ def load_cert_files(cert_path: Optional[str]) -> Dict[str, dict]:
         return {}
 
 
-ABI_FLAG_PREFIXES = (
-    "-fpack-struct",
-    "-fshort-enums",
-    "-funsigned-char",
-    "-fsigned-char",
-    "-fstrict-aliasing",
-    "-fno-strict-aliasing",
-    "-m32",
-    "-m64",
-)
-
-
-def extract_abi_flags(flags: List[str]) -> List[str]:
-    return sorted(f for f in flags if f.startswith(ABI_FLAG_PREFIXES))
+def build_dep_flags_for_snapshot(
+    dep_flags: List[str], src_path: Path, out_file: Optional[str]
+) -> List[str]:
+    """
+    Prepare dependency-file flags for clang -E snapshot so Make/Ninja .d files
+    are generated with the exact same target and output path as plain clang.
+    """
+    if not dep_flags:
+        return []
+    out_flags = list(dep_flags)
+    has_mf = any(f == "-MF" or f.startswith("-MF") for f in out_flags)
+    has_mt = any(f in ("-MT", "-MQ") or f.startswith(("-MT", "-MQ")) for f in out_flags)
+    if any(f in ("-MD", "-MMD") for f in out_flags):
+        target_name = out_file if out_file else (src_path.stem + ".o")
+        if not has_mf:
+            d_path = str(Path(target_name).with_suffix(".d"))
+            out_flags += ["-MF", d_path]
+        if not has_mt:
+            out_flags += ["-MT", target_name]
+    return out_flags
 
 
 def preprocess_snapshot(
     src_path: Path,
     pp_flags: List[str],
     abi_flags: List[str],
+    dep_flags: List[str],
     sdk: Optional[str],
     out_i: Path,
     target_triple: str,
+    out_file: Optional[str],
 ) -> Tuple[int, str, str]:
     cmd = [LLVM_CLANG]
     if sdk:
         cmd += ["-isysroot", sdk]
-    cmd += ["-E", "-P", f"-I{PAL_ROOT}/examples", *pp_flags, str(src_path), "-o", str(out_i)]
+    snap_deps = build_dep_flags_for_snapshot(dep_flags, src_path, out_file)
+    cmd += [
+        "-E",
+        "-P",
+        f"-I{PAL_ROOT}/examples",
+        *pp_flags,
+        *snap_deps,
+        str(src_path),
+        "-o",
+        str(out_i),
+    ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         return res.returncode, "", res.stderr
@@ -109,6 +138,45 @@ def preprocess_snapshot(
     tu_header = target_triple + "\n" + (" ".join(abi_flags) + "\n" if abi_flags else "")
     tu_sha = hashlib.sha256((tu_header + pp_text).encode("utf-8")).hexdigest()
     return 0, tu_sha, ""
+
+
+def aggregate_stats(per_tu_paths: List[Path], out_path: str) -> None:
+    """Aggregate per-TU JSON stats written by libPgsPass into a single summary JSON."""
+    entries = []
+    totals: Dict[str, int] = {
+        "verified_functions": 0,
+        "unverified_functions": 0,
+        "asan_elided_functions": 0,
+        "ubsan_checks_removed": 0,
+        "ubsan_checks_kept": 0,
+        "boundary_region_checks": 0,
+        "boundary_disjoint_checks": 0,
+        "boundary_scalar_checks": 0,
+        "internal_direct_calls": 0,
+    }
+    for p in per_tu_paths:
+        if not p.exists():
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        entries.append(d)
+        for k in totals:
+            totals[k] += int(d.get(k, 0))
+
+    if not entries:
+        return
+    if len(entries) == 1:
+        merged = dict(entries[0])
+        merged["files"] = entries
+    else:
+        merged = dict(totals)
+        merged["files"] = entries
+
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def main() -> int:
@@ -124,11 +192,12 @@ def main() -> int:
     clang_args: List[str] = []
     c_sources: List[str] = []
     cxx_sources: List[str] = []
-    pp_flags: List[str] = []
     sanitize_values: List[str] = []
     has_isysroot = False
+    preprocess_only = False
     compile_only = False
     emit_asm_or_ir = False
+    out_file: Optional[str] = None
 
     i = 0
     while i < len(raw_args):
@@ -156,14 +225,15 @@ def main() -> int:
                 sanitize_values.extend(a.split("=", 1)[1].split(","))
             if a == "-isysroot":
                 has_isysroot = True
-            if a in ("-c", "-S", "-E", "-fsyntax-only"):
+            if a in ("-E", "-M", "-MM", "-fsyntax-only"):
+                preprocess_only = True
                 compile_only = True
-            if a in ("-S", "-E", "-fsyntax-only"):
+            if a in ("-c", "-S"):
+                compile_only = True
+            if a == "-S":
                 emit_asm_or_ir = True
-            if a.startswith("-I") or a.startswith("-D") or a.startswith("-U") or a.startswith("-std="):
-                pp_flags.append(a)
-            elif a in ("-I", "-D", "-U", "-include") and i + 1 < len(raw_args):
-                pp_flags += [a, raw_args[i + 1]]
+            if a == "-o" and i + 1 < len(raw_args):
+                out_file = raw_args[i + 1]
             if not a.startswith("-") and Path(a).exists():
                 if a.endswith(".c"):
                     c_sources.append(a)
@@ -174,6 +244,20 @@ def main() -> int:
         i += 1
 
     compiler_bin = LLVM_CLANGXX if is_cxx else LLVM_CLANG
+    sdk = None if has_isysroot else get_macos_sdk()
+
+    # Dedicated path for -E / -M / -MM / -fsyntax-only: invoke Clang directly without
+    # PGS pass or .i snapshotting so stdout/depfiles match plain Clang identically!
+    if preprocess_only:
+        cmd = [compiler_bin]
+        if sdk:
+            cmd += ["-isysroot", sdk]
+        cmd += [f"-I{PAL_ROOT}/examples", *clang_args]
+        if pgs_verbose:
+            print("[pgs-cc:preprocess]", " ".join(cmd), file=sys.stderr)
+        return subprocess.run(cmd).returncode
+
+    pp_flags, dep_flags, abi_flags, clang_no_dep = split_clang_flags(clang_args)
 
     # Strict validation: plugin & runtime MUST exist if --pgs-strict is requested.
     plugin_ok = Path(PASS_PLUGIN).exists()
@@ -195,12 +279,9 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        # Do not load PGS pass if ASan is not enabled.
         plugin_ok = False
 
-    sdk = None if has_isysroot else get_macos_sdk()
     target_triple = get_target_triple(clang_args)
-    abi_flags = extract_abi_flags(clang_args)
 
     tmp_dir = tempfile.TemporaryDirectory(prefix="pgs_cc_")
     try:
@@ -213,6 +294,7 @@ def main() -> int:
                 "-o",
                 pgs_cert,
                 *pp_flags,
+                *abi_flags,
                 *c_sources,
             ]
             if pgs_key_file:
@@ -249,18 +331,19 @@ def main() -> int:
         )
 
         # Case 1: Single-file compile-only (-c / -S) with a certified .c source ->
-        # preprocess to immutable .i snapshot and compile directly with -pgs-tu-sha256.
+        # preprocess to immutable .i snapshot (emitting .d depfiles if requested!)
+        # and compile directly with -pgs-tu-sha256.
         if compile_only and len(c_sources) == 1 and plugin_ok and pgs_cert:
             src_real = Path(c_sources[0]).resolve()
             snap_i = td / (src_real.stem + ".i")
             rc, tu_sha, err = preprocess_snapshot(
-                src_real, pp_flags, abi_flags, sdk, snap_i, target_triple
+                src_real, pp_flags, abi_flags, dep_flags, sdk, snap_i, target_triple, out_file
             )
             if rc != 0:
                 sys.stderr.write(err)
                 return rc
             replaced_args = [
-                str(snap_i) if a == c_sources[0] else a for a in clang_args
+                str(snap_i) if a == c_sources[0] else a for a in clang_no_dep
             ]
             cmd = [LLVM_CLANG]
             if sdk:
@@ -287,11 +370,11 @@ def main() -> int:
             return subprocess.run(cmd).returncode
 
         # Case 2: Multi-file compile+link -> compile each certified .c via immutable .i -> .o
-        # with its own exact TU SHA-256, then link all objects together!
+        # with its own exact TU SHA-256 and per-TU stats file, then aggregate stats & link!
         if (not compile_only) and (not emit_asm_or_ir) and plugin_ok and pgs_cert and c_sources:
             non_source_flags: List[str] = []
             skip_next = False
-            for idx, a in enumerate(clang_args):
+            for a in clang_no_dep:
                 if skip_next:
                     skip_next = False
                     continue
@@ -305,6 +388,7 @@ def main() -> int:
                 non_source_flags.append(a)
 
             obj_map: Dict[str, str] = {}
+            per_tu_stats: List[Path] = []
             for idx, src in enumerate(c_sources):
                 src_real = Path(src).resolve()
                 is_in_cert = str(src_real) in cert_files
@@ -313,7 +397,14 @@ def main() -> int:
                 if is_in_cert or pgs_strict:
                     snap_i = td / f"tu_{idx}_{src_real.stem}.i"
                     rc, tu_sha, err = preprocess_snapshot(
-                        src_real, pp_flags, abi_flags, sdk, snap_i, target_triple
+                        src_real,
+                        pp_flags,
+                        abi_flags,
+                        dep_flags if len(c_sources) == 1 else [],
+                        sdk,
+                        snap_i,
+                        target_triple,
+                        out_file,
                     )
                     if rc != 0:
                         sys.stderr.write(err)
@@ -334,7 +425,9 @@ def main() -> int:
                     if pgs_key_file:
                         ccmd += ["-mllvm", f"-pgs-key-file={pgs_key_file}"]
                     if pgs_stats and is_in_cert:
-                        ccmd += ["-mllvm", f"-pgs-stats={pgs_stats}"]
+                        st_path = td / f"stats_{idx}.json"
+                        per_tu_stats.append(st_path)
+                        ccmd += ["-mllvm", f"-pgs-stats={st_path}"]
                     if pgs_strict and is_in_cert:
                         ccmd += ["-mllvm", "-pgs-strict"]
                     ccmd += non_source_flags + ["-c", str(snap_i), "-o", str(obj_out)]
@@ -352,8 +445,11 @@ def main() -> int:
                     return cres.returncode
                 obj_map[src] = str(obj_out)
 
+            if pgs_stats and per_tu_stats:
+                aggregate_stats(per_tu_stats, pgs_stats)
+
             # Link step (use clang++ when linking C++ objects!)
-            link_args = [obj_map.get(a, a) for a in clang_args]
+            link_args = [obj_map.get(a, a) for a in clang_no_dep]
             lcmd = [compiler_bin]
             if sdk:
                 lcmd += ["-isysroot", sdk]
@@ -368,7 +464,7 @@ def main() -> int:
         if (not compile_only) and (not emit_asm_or_ir) and is_cxx and c_sources and cxx_sources:
             non_src_flags: List[str] = []
             skip_next = False
-            for a in clang_args:
+            for a in clang_no_dep:
                 if skip_next:
                     skip_next = False
                     continue
@@ -380,10 +476,17 @@ def main() -> int:
                 if a.endswith(".o") or a.endswith(".a") or a.startswith("-l") or a.startswith("-Wl,"):
                     continue
                 non_src_flags.append(a)
-            obj_map: Dict[str, str] = {}
+            obj_map = {}
             for idx, src in enumerate(c_sources):
                 obj_out = td / f"fb_c_{idx}.o"
-                ccmd = [LLVM_CLANG] + (["-isysroot", sdk] if sdk else []) + base_san_flags + [f"-I{PAL_ROOT}/examples"] + non_src_flags + ["-c", src, "-o", str(obj_out)]
+                ccmd = (
+                    [LLVM_CLANG]
+                    + (["-isysroot", sdk] if sdk else [])
+                    + base_san_flags
+                    + [f"-I{PAL_ROOT}/examples"]
+                    + non_src_flags
+                    + ["-c", src, "-o", str(obj_out)]
+                )
                 cres = subprocess.run(ccmd)
                 if cres.returncode != 0:
                     return cres.returncode

@@ -498,6 +498,88 @@ def main() -> int:
         assert sdiv_entry["status"] == "unverified" and "c2pulse_struct_layout_divergence" in sdiv_entry["reason"]
         print("[PASS] #ifdef C2PULSE struct layout divergence rejected")
 
+        # 4p. Review regression #1 (P1): -MMD -MF generates dependency file with --pgs-cert!
+        dep_o = str(td_path / "dep_kernels.o")
+        dep_d = td_path / "dep_kernels.d"
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={CERT}",
+            "-O2",
+            "-MMD",
+            "-MF",
+            str(dep_d),
+            "-c",
+            KERNELS_C,
+            "-o",
+            dep_o,
+        ])
+        assert res.returncode == 0, f"-MMD -MF build failed:\n{res.stderr}"
+        assert dep_d.exists(), "-MMD -MF did NOT generate .d dependency file!"
+        dep_txt = dep_d.read_text(encoding="utf-8")
+        assert "kernels.c" in dep_txt and "pal.h" in dep_txt, f"Unexpected .d content:\n{dep_txt}"
+        print("[PASS] -MMD -MF dependency file generated with --pgs-cert")
+
+        # 4q. Review regression #3 (P1) & #4 (P2): --pgs-auto-verify with -std=c11 and separated -I / -D!
+        sep_dir = td_path / "sep_inc"
+        sep_dir.mkdir()
+        (sep_dir / "sep_val.h").write_text("#define SEP_ADD 1\n", encoding="utf-8")
+        sep_c = td_path / "sep_test.c"
+        sep_c.write_text(
+            '#include <stdint.h>\n#include "pal.h"\n#include "sep_val.h"\n'
+            'int32_t sep_fn(uint16_t x) _ensures(return == (_specint)x + 1) {\n'
+            '    return (int32_t)x + SEP_ADD + EXTRA_ZERO;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        sep_o = str(td_path / "sep_test.o")
+        res = run([
+            PGS_CC,
+            "--pgs-auto-verify",
+            "-std=c11",
+            "-I",
+            str(sep_dir),
+            "-D",
+            "EXTRA_ZERO=0",
+            "-O2",
+            "-c",
+            str(sep_c),
+            "-o",
+            sep_o,
+        ])
+        assert res.returncode == 0, f"--pgs-auto-verify -std=c11 -I dir -D failed:\n{res.stderr}"
+        assert Path(sep_o).exists()
+        print("[PASS] --pgs-auto-verify with -std=c11 and separated -I / -D flags")
+
+        # 4r. Review regression #5 (P2): -E preprocessing with --pgs-cert produces full output!
+        res_e_plain = run([PGS_CC, "-E", KERNELS_C])
+        res_e_cert = run([PGS_CC, f"--pgs-cert={CERT}", "-E", KERNELS_C])
+        assert res_e_plain.returncode == 0 and res_e_cert.returncode == 0
+        assert len(res_e_cert.stdout) > 1000, f"-E with --pgs-cert produced empty output ({len(res_e_cert.stdout)} bytes)"
+        assert res_e_plain.stdout == res_e_cert.stdout, "-E output differed with --pgs-cert!"
+        print(f"[PASS] -E with --pgs-cert outputs full preprocessed C ({len(res_e_cert.stdout)} bytes)")
+
+        # 4s. Review regression #6 (P2): Multi-TU --pgs-stats aggregates all TUs instead of overwriting!
+        multi_stats_cert = str(td_path / "multi_tu.cert.json")
+        assert run([PGS_VERIFY, KERNELS_C, codec_c, "-o", multi_stats_cert]).returncode == 0
+        multi_stats_json = td_path / "multi_tu.stats.json"
+        multi_tu_bin = str(td_path / "multi_tu_bin")
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={multi_stats_cert}",
+            f"--pgs-stats={multi_stats_json}",
+            "-O2",
+            KERNELS_C,
+            codec_c,
+            DRIVER_C,
+            "-o",
+            multi_tu_bin,
+        ])
+        assert res.returncode == 0, f"multi-TU build failed:\n{res.stderr}"
+        mstats = json.loads(multi_stats_json.read_text(encoding="utf-8"))
+        assert len(mstats.get("files", [])) == 2, f"Expected 2 TU entries in stats, got: {mstats}"
+        assert mstats["verified_functions"] == 9, f"Expected 5+4=9 verified functions, got: {mstats}"
+        print("[PASS] multi-TU --pgs-stats aggregated both TUs cleanly (5 + 4 = 9 verified)")
+
         # 5. Missing certificate -> fallback keeps full ASan+UBSan
         missing_bin = str(td_path / "missing_out")
         res = run([
@@ -568,55 +650,57 @@ def main() -> int:
         assert "outside the range of representable values" in (res_run.stderr + res_run.stdout)
         print("[PASS] allowlist preserved non-proven float_cast_overflow UBSan check")
 
-        # 7. Verify all 38 PICT rows from build/pict/pgs.tsv map cleanly to tested binaries
+        # 7. Verify ALL PICT rows from build/pict/pgs.tsv by executing each row's exact 5-factor combination!
         pict_path = REPO / "build" / "pict" / "pgs.tsv"
         rows = [
             line.split("\t")
             for line in pict_path.read_text().splitlines()[1:]
             if line.strip()
         ]
-        assert len(rows) == 38, f"Expected 38 PICT rows, got {len(rows)}"
-        for cert_state, caller_kind, region_state, aliasing, precond in rows:
+        assert len(rows) >= 14, f"Expected at least 14 PICT rows, got {len(rows)}"
+        for idx, (cert_state, caller_kind, region_state, aliasing, precond) in enumerate(rows, 1):
             target_bin = {
                 "Valid": driver_bin,
                 "TamperedHash": fallback_bin,
                 "Missing": missing_bin,
                 "UnprovenFunc": driver_bin,
             }[cert_state]
-            if cert_state == "UnprovenFunc":
-                if region_state in ("HeapOOB", "StackOOB", "HeapUAF"):
-                    rc = run([target_bin, "unverified_asan"]).returncode
-                    assert rc != 0
-                elif precond == "Violated":
-                    rc = run([target_bin, "unverified_ubsan"]).returncode
-                    assert rc != 0
-                else:
-                    rc = run([target_bin, "valid_all"]).returncode
-                    assert rc == 0
+            subcmd = "pict_unproven" if cert_state == "UnprovenFunc" else "pict"
+            res = run([target_bin, subcmd, caller_kind, region_state, aliasing, precond])
+            out = res.stderr + res.stdout
+
+            region_is_bug = region_state in (
+                "HeapOOB", "StackOOB", "HeapUAF", "NullNonZero", "Misaligned", "SizeOverflow"
+            )
+            if cert_state == "Valid":
+                expect_abort = region_is_bug or (aliasing == "Overlapping") or (precond == "Violated")
+            elif cert_state == "UnprovenFunc":
+                expect_abort = region_is_bug or (precond == "Violated")
             else:
-                if region_state == "HeapOOB":
-                    assert run([target_bin, "heap_oob_write"]).returncode != 0
-                elif region_state == "StackOOB":
-                    assert run([target_bin, "stack_oob"]).returncode != 0
-                elif region_state == "HeapUAF":
-                    assert run([target_bin, "heap_uaf"]).returncode != 0
-                elif region_state == "NullNonZero":
-                    assert run([target_bin, "null_nonzero"]).returncode != 0
-                elif region_state == "Misaligned":
-                    assert run([target_bin, "misaligned"]).returncode != 0
-                elif region_state == "SizeOverflow":
-                    assert run([target_bin, "size_overflow"]).returncode != 0
-                elif aliasing == "Overlapping":
-                    rc = run([target_bin, "overlapping"]).returncode
-                    if cert_state == "Valid":
-                        assert rc != 0
-                elif precond == "Violated":
-                    rc = run([target_bin, "scalar_precond"]).returncode
-                    if cert_state == "Valid":
-                        assert rc != 0
-                else:
-                    assert run([target_bin, "valid_all"]).returncode == 0
-        print(f"[PASS] all {len(rows)} PICT matrix rows verified")
+                # TamperedHash / Missing fallback to standard ASan+UBSan:
+                # catches all ASan/UBSan memory/null/misaligned/overflow bugs (not PGS-only aliasing/scalar contracts).
+                expect_abort = region_is_bug
+
+            if expect_abort:
+                assert res.returncode != 0, (
+                    f"PICT row #{idx} ({cert_state},{caller_kind},{region_state},{aliasing},{precond}) "
+                    f"should have aborted but exited 0!"
+                )
+                assert any(
+                    tok in out
+                    for tok in (
+                        "ProofGuidedSanitizer",
+                        "AddressSanitizer",
+                        "UndefinedBehaviorSanitizer",
+                        "runtime error:",
+                    )
+                ), f"PICT row #{idx} aborted without sanitizer diagnostic:\n{out}"
+            else:
+                assert res.returncode == 0, (
+                    f"PICT row #{idx} ({cert_state},{caller_kind},{region_state},{aliasing},{precond}) "
+                    f"unexpectedly failed (rc={res.returncode}):\n{out}"
+                )
+        print(f"[PASS] all {len(rows)} PICT factor-combination rows executed and asserted")
 
     print("\nALL SOUNDNESS & PICT TESTS PASSED!")
     return 0

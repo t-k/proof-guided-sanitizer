@@ -21,6 +21,7 @@ CXX_STDLIB :=
 endif
 PAL_ROOT ?= $(HOME)/.local/share/toolchains/pal
 PASS_PLUGIN := build/libPgsPass.$(PLUGIN_EXT)
+CADICAL ?= $(shell command -v cadical 2>/dev/null || echo cadical)
 
 export CLANG
 
@@ -55,7 +56,7 @@ pict:
 cbmc-rt:
 	PATH=/usr/bin:$$PATH cbmc -DPGS_NO_ASAN_LINK -Iruntime tests/cbmc_rt_harness.c runtime/pgs_rt.c \
 		--function cbmc_check_rt --unsigned-overflow-check --signed-overflow-check \
-		--pointer-check --bounds-check --external-sat-solver /opt/homebrew/bin/cadical
+		--pointer-check --bounds-check --external-sat-solver "$(CADICAL)"
 
 verify-pgs: build-pgs
 	PGS_CLANG=$(LLVM_CLANG) ./bin/pgs-verify -v examples/kernels.c -o build/kernels.cert.json

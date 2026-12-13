@@ -70,12 +70,155 @@ static int run_valid_all(void) {
     return 0;
 }
 
+static int run_pict_case(const char *caller_kind,
+                         const char *region_state,
+                         const char *aliasing,
+                         const char *scalar_precond,
+                         int unproven_mode) {
+    int is_verified_caller = (strcmp(caller_kind, "Verified") == 0);
+    int is_overlapping = (strcmp(aliasing, "Overlapping") == 0);
+    int is_precond_violated = (strcmp(scalar_precond, "Violated") == 0);
+
+    if (unproven_mode) {
+        if (strcmp(region_state, "HeapOOB") == 0) {
+            int32_t *b = (int32_t *)calloc(4, sizeof(int32_t));
+            unverified_write(b, 4, 1);
+            free(b);
+            return 0;
+        }
+        if (strcmp(region_state, "StackOOB") == 0) {
+            int32_t b[4] = {0};
+            unverified_write(b, 4, 1);
+            return 0;
+        }
+        if (strcmp(region_state, "HeapUAF") == 0) {
+            int32_t *b = (int32_t *)calloc(4, sizeof(int32_t));
+            free(b);
+            unverified_write(b, 0, 1);
+            return 0;
+        }
+        if (strcmp(region_state, "NullNonZero") == 0) {
+            unverified_write(NULL, 0, 1);
+            return 0;
+        }
+        if (strcmp(region_state, "Misaligned") == 0) {
+            char raw[32] = {0};
+            unverified_write((int32_t *)(raw + 1), 0, 1);
+            return 0;
+        }
+        if (strcmp(region_state, "SizeOverflow") == 0) {
+            int32_t b[4] = {0};
+            unverified_write(b, SIZE_MAX / 2, 1);
+            return 0;
+        }
+        if (is_precond_violated) {
+            volatile int32_t a = INT32_MAX, b = 1;
+            return unverified_add(a, b) == 0 ? 0 : 0;
+        }
+        return run_valid_all();
+    }
+
+    if (is_verified_caller) {
+        /* Exercises verified-to-verified internal call (weight_map -> __pgs_verified_weight_scalar). */
+        uint16_t src[16];
+        int32_t dst[16];
+        for (size_t i = 0; i < 16; i++) src[i] = (uint16_t)(i * 100);
+        weight_map(dst, src, 16);
+        for (size_t i = 0; i < 16; i++) {
+            int64_t x = src[i];
+            assert(dst[i] == (int32_t)(x * (65535LL - x)));
+        }
+        return 0;
+    }
+
+    /* Unverified caller: construct exact combination of (RegionState, Aliasing, ScalarPrecond). */
+    if (strcmp(region_state, "EmptyLen") == 0) {
+        add_one_u16(NULL, NULL, 0);
+        xor_cipher(NULL, NULL, 0, 0x5A);
+        assert(bounded_sum_u16(NULL, 0) == 0);
+    } else if (strcmp(region_state, "Valid") == 0) {
+        if (is_overlapping) {
+            uint8_t buf[32] = {0};
+            xor_cipher(buf + 1, buf, 16, 0xFF);
+        } else {
+            uint16_t src[16] = {1, 2, 3, 4};
+            int32_t dst[16] = {0};
+            add_one_u16(dst, src, 16);
+            assert(dst[0] == 2 && dst[3] == 5);
+        }
+    } else if (strcmp(region_state, "HeapOOB") == 0) {
+        if (is_overlapping) {
+            uint8_t *b = (uint8_t *)calloc(16, 1);
+            xor_cipher(b + 1, b, 16, 0xFF);
+            free(b);
+        } else {
+            uint16_t *src = (uint16_t *)calloc(16, sizeof(uint16_t));
+            int32_t *dst = (int32_t *)calloc(15, sizeof(int32_t));
+            add_one_u16(dst, src, 16);
+            free(src); free(dst);
+        }
+    } else if (strcmp(region_state, "StackOOB") == 0) {
+        if (is_overlapping) {
+            uint8_t b[16] = {0};
+            xor_cipher(b + 1, b, 16, 0xFF);
+        } else {
+            uint16_t src[16] = {0};
+            int32_t dst[15] = {0};
+            add_one_u16(dst, src, 16);
+        }
+    } else if (strcmp(region_state, "HeapUAF") == 0) {
+        if (is_overlapping) {
+            uint8_t *b = (uint8_t *)calloc(32, 1);
+            free(b);
+            xor_cipher(b + 1, b, 16, 0xFF);
+        } else {
+            uint16_t *src = (uint16_t *)calloc(16, sizeof(uint16_t));
+            int32_t *dst = (int32_t *)calloc(16, sizeof(int32_t));
+            free(src);
+            add_one_u16(dst, src, 16);
+            free(dst);
+        }
+    } else if (strcmp(region_state, "NullNonZero") == 0) {
+        uint16_t src[4] = {1, 2, 3, 4};
+        add_one_u16(NULL, src, 4);
+    } else if (strcmp(region_state, "Misaligned") == 0) {
+        char raw[64] = {0};
+        if (is_overlapping) {
+            add_one_u16((int32_t *)(raw + 1), (const uint16_t *)(raw + 2), 4);
+        } else {
+            uint16_t src[4] = {1, 2, 3, 4};
+            add_one_u16((int32_t *)(raw + 1), src, 4);
+        }
+    } else if (strcmp(region_state, "SizeOverflow") == 0) {
+        uint16_t src[4] = {1, 2, 3, 4};
+        int32_t dst[4] = {0};
+        add_one_u16(dst, src, SIZE_MAX / 2);
+    } else {
+        fprintf(stderr, "unknown region_state: %s\n", region_state);
+        return 2;
+    }
+
+    if (is_precond_violated) {
+        uint16_t *src = (uint16_t *)calloc(65536, sizeof(uint16_t));
+        (void)bounded_sum_u16(src, 65536);
+        free(src);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <case>\n", argv[0]);
         return 2;
     }
     const char *c = argv[1];
+
+    if (strcmp(c, "pict") == 0 && argc >= 6) {
+        return run_pict_case(argv[2], argv[3], argv[4], argv[5], 0);
+    }
+    if (strcmp(c, "pict_unproven") == 0 && argc >= 6) {
+        return run_pict_case(argv[2], argv[3], argv[4], argv[5], 1);
+    }
 
     if (strcmp(c, "valid_all") == 0) {
         return run_valid_all();
