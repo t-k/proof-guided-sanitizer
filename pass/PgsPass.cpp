@@ -11,8 +11,13 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/Passes/PassBuilder.h"
+#if __has_include("llvm/Plugins/PassPlugin.h")
 #include "llvm/Plugins/PassPlugin.h"
+#else
+#include "llvm/Passes/PassPlugin.h"
+#endif
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
@@ -528,8 +533,13 @@ bool isSafeHandlerBlock(const BasicBlock &BB, const CallBase *HandlerCall) {
     for (const Instruction &I : BB) {
         if (&I == HandlerCall)
             continue;
+#if LLVM_VERSION_MAJOR >= 23
+        if (isa<UnreachableInst>(&I) || isa<UncondBrInst>(&I) || isa<CondBrInst>(&I))
+            continue;
+#else
         if (isa<UnreachableInst>(&I) || isa<BranchInst>(&I))
             continue;
+#endif
         // Allow pure casts/GEPs/computations that prepare handler arguments.
         if (I.mayHaveSideEffects() || I.mayReadFromMemory())
             return false;
@@ -598,31 +608,52 @@ void eliminateProvenUbsanChecks(Function &F,
         // Determine if this is an abort handler (ends in unreachable)
         // or recoverable handler (ends in unconditional branch to ContBB).
         BasicBlock *RecoverContBB = nullptr;
-        if (auto *BI = dyn_cast<BranchInst>(HandlerBB->getTerminator())) {
+        Instruction *Term = HandlerBB->getTerminator();
+#if LLVM_VERSION_MAJOR >= 23
+        if (auto *UBI = dyn_cast<UncondBrInst>(Term)) {
+            RecoverContBB = UBI->getSuccessor();
+        } else if (!isa<UnreachableInst>(Term)) {
+            Stats.UbsanChecksKept++;
+            continue;
+        }
+#else
+        if (auto *BI = dyn_cast<BranchInst>(Term)) {
             if (BI->isUnconditional())
                 RecoverContBB = BI->getSuccessor(0);
             else {
                 Stats.UbsanChecksKept++;
                 continue;
             }
-        } else if (!isa<UnreachableInst>(HandlerBB->getTerminator())) {
+        } else if (!isa<UnreachableInst>(Term)) {
             Stats.UbsanChecksKept++;
             continue;
         }
+#endif
 
         SmallVector<BasicBlock *, 4> Preds(predecessors(HandlerBB));
         bool AnyRewritten = false;
         for (BasicBlock *Pred : Preds) {
-            auto *BI = dyn_cast<BranchInst>(Pred->getTerminator());
+            Instruction *PredTerm = Pred->getTerminator();
+            BasicBlock *Succ0 = nullptr;
+            BasicBlock *Succ1 = nullptr;
+#if LLVM_VERSION_MAJOR >= 23
+            auto *CBI = dyn_cast<CondBrInst>(PredTerm);
+            if (!CBI)
+                continue;
+            Succ0 = CBI->getSuccessor(0);
+            Succ1 = CBI->getSuccessor(1);
+#else
+            auto *BI = dyn_cast<BranchInst>(PredTerm);
             if (!BI || !BI->isConditional())
                 continue;
+            Succ0 = BI->getSuccessor(0);
+            Succ1 = BI->getSuccessor(1);
+#endif
             BasicBlock *OtherSucc = nullptr;
-            if (BI->getSuccessor(0) == HandlerBB &&
-                BI->getSuccessor(1) != HandlerBB) {
-                OtherSucc = BI->getSuccessor(1);
-            } else if (BI->getSuccessor(1) == HandlerBB &&
-                       BI->getSuccessor(0) != HandlerBB) {
-                OtherSucc = BI->getSuccessor(0);
+            if (Succ0 == HandlerBB && Succ1 != HandlerBB) {
+                OtherSucc = Succ1;
+            } else if (Succ1 == HandlerBB && Succ0 != HandlerBB) {
+                OtherSucc = Succ0;
             } else {
                 continue;
             }
@@ -632,9 +663,9 @@ void eliminateProvenUbsanChecks(Function &F,
             // Update PHI nodes in HandlerBB before removing the incoming edge!
             HandlerBB->removePredecessor(Pred);
             // Replace conditional branch with unconditional branch to safe path.
-            IRBuilder<> Builder(BI);
+            IRBuilder<> Builder(PredTerm);
             Builder.CreateBr(OtherSucc);
-            BI->eraseFromParent();
+            PredTerm->eraseFromParent();
             AnyRewritten = true;
             Stats.UbsanChecksRemoved++;
         }
