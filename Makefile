@@ -1,10 +1,9 @@
 UNAME_S := $(shell uname -s)
-CLANG ?= /usr/bin/clang
 ifeq ($(UNAME_S),Darwin)
-LLVM_ROOT ?= /opt/homebrew/opt/llvm@22
-LLVM_CLANG ?= $(LLVM_ROOT)/bin/clang
-LLVM_CLANGXX ?= $(LLVM_ROOT)/bin/clang++
-LLVM_CONFIG ?= $(LLVM_ROOT)/bin/llvm-config
+LLVM_ROOT ?= $(shell if [ -x /opt/homebrew/opt/llvm@22/bin/clang ]; then echo /opt/homebrew/opt/llvm@22; elif [ -x /opt/homebrew/opt/llvm/bin/clang ]; then echo /opt/homebrew/opt/llvm; fi)
+LLVM_CLANG ?= $(if $(LLVM_ROOT),$(LLVM_ROOT)/bin/clang,clang)
+LLVM_CLANGXX ?= $(if $(LLVM_ROOT),$(LLVM_ROOT)/bin/clang++,clang++)
+LLVM_CONFIG ?= $(if $(LLVM_ROOT),$(LLVM_ROOT)/bin/llvm-config,llvm-config)
 MACOS_SDK := $(shell xcrun --show-sdk-path 2>/dev/null)
 SYSROOT_FLAG := $(if $(MACOS_SDK),-isysroot $(MACOS_SDK),)
 PLUGIN_EXT := dylib
@@ -23,11 +22,9 @@ PAL_ROOT ?= $(HOME)/.local/share/toolchains/pal
 PASS_PLUGIN := build/libPgsPass.$(PLUGIN_EXT)
 CADICAL ?= $(shell command -v cadical 2>/dev/null || echo cadical)
 
-export CLANG
+.PHONY: all build-pgs verify-pgs test-pgs test-ci bench-pgs bench-fuzz cbmc-rt tla pict mutation-rt clean
 
-.PHONY: all build-pgs verify-pgs test-pgs bench-pgs bench-fuzz cbmc-rt tla pict mutation-rt check auto bench mutation mutation-array clean
-
-all: build-pgs tla pict cbmc-rt verify-pgs test-pgs
+all: build-pgs tla pict cbmc-rt verify-pgs test-pgs test-ci
 
 build/libpgs_rt.a: runtime/pgs_rt.c runtime/pgs_rt.h
 	mkdir -p build
@@ -66,6 +63,11 @@ test-pgs: build-pgs pict verify-pgs
 	./build/test_rt_math
 	python3 tests/test_soundness.py
 
+test-ci: build-pgs
+	$(LLVM_CLANG) $(SYSROOT_FLAG) -std=c11 -O2 -Wall -Wextra -Werror -DPGS_NO_ASAN_LINK -Iruntime tests/test_rt_math.c runtime/pgs_rt.c -o build/test_rt_math
+	./build/test_rt_math
+	PGS_CLANG=$(LLVM_CLANG) PGS_CLANGXX=$(LLVM_CLANGXX) python3 tests/test_ci_portable.py
+
 bench-pgs: build-pgs verify-pgs
 	$(LLVM_CLANG) $(SYSROOT_FLAG) -I$(PAL_ROOT)/examples -O3 examples/kernels.c benchmarks/bench_suite.c -o build/bench_native
 	$(LLVM_CLANG) $(SYSROOT_FLAG) -I$(PAL_ROOT)/examples -O3 -fsanitize=address,undefined -fno-sanitize-recover=all examples/kernels.c benchmarks/bench_suite.c -o build/bench_asan
@@ -89,28 +91,6 @@ mutation-rt:
 	tmtc --source-only --lines runtime/pgs_rt.c:1-94 \
 		--build-cmd 'mkdir -p build && $(LLVM_CLANG) $(SYSROOT_FLAG) -std=c11 -O2 -DPGS_NO_ASAN_LINK -Iruntime tests/test_rt_math.c runtime/pgs_rt.c -o build/trial_rt' \
 		--test-cmd './build/trial_rt' --jobs 4 runtime/pgs_rt.c
-
-# --- Legacy prototype targets (preserved for backwards compatibility) ---
-check:
-	sh verify.sh
-auto:
-	sh verify.sh auto
-FLAGS = -std=c11 -O3 -fsanitize=address,undefined -fno-sanitize-recover=all
-REF = -Dpgs=reference -Dpgs_map=reference_map
-NOVEC = -fno-vectorize -fno-slp-vectorize
-bench: check
-	$(CLANG) $(FLAGS) $(REF) -c array.c -o build/ref.o
-	$(CLANG) $(FLAGS) bench.c build/ref.o build/pgs.o -o build/bench
-	build/bench
-	$(CLANG) $(FLAGS) $(NOVEC) $(REF) -c array.c -o build/ref_scalar.o
-	$(CLANG) $(FLAGS) $(NOVEC) -DPGS_GUIDED -c array.c -o build/guided_scalar.o
-	$(CLANG) $(FLAGS) bench.c build/ref_scalar.o build/guided_scalar.o -o build/bench_scalar
-	build/bench_scalar
-mutation:
-	mkdir -p build
-	tmtc --source-only --build-cmd 'mkdir -p build && $$CC -O2 test.c baseline.c kernel.c -o build/trial' --test-cmd './build/trial' --jobs 2 kernel.c
-mutation-array:
-	tmtc --source-only --build-cmd 'mkdir -p build && pict array.pict /e:array.seed.tsv > build/array.tsv && pict-check array.pict array.seed.tsv build/array.tsv && $$CC $(FLAGS) -DPGS_GUIDED -DPGS_TEST array_test.c array.c -o build/trial_array' --test-cmd './build/trial_array < build/array.tsv' --jobs 2 array.c
 
 clean:
 	rm -rf build .pgs-cache

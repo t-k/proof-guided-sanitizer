@@ -25,11 +25,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pgs_cli import split_clang_flags  # noqa: E402
 
 IS_DARWIN = sys.platform == "darwin"
-DEFAULT_LLVM_BIN = (
-    "/opt/homebrew/opt/llvm@22/bin"
-    if IS_DARWIN and Path("/opt/homebrew/opt/llvm@22/bin/clang").exists()
-    else ""
-)
+
+
+def _find_default_llvm_bin() -> str:
+    if IS_DARWIN:
+        for cand in ("/opt/homebrew/opt/llvm@22/bin", "/opt/homebrew/opt/llvm/bin"):
+            if Path(cand, "clang").exists():
+                return cand
+    return ""
+
+
+DEFAULT_LLVM_BIN = _find_default_llvm_bin()
 LLVM_CLANG = os.environ.get(
     "PGS_CLANG",
     f"{DEFAULT_LLVM_BIN}/clang" if DEFAULT_LLVM_BIN else (shutil.which("clang") or "clang"),
@@ -121,10 +127,11 @@ def preprocess_snapshot(
     if sdk:
         cmd += ["-isysroot", sdk]
     snap_deps = build_dep_flags_for_snapshot(dep_flags, src_path, out_file)
+    pal_inc = [f"-I{PAL_ROOT}/examples"] if Path(PAL_ROOT, "examples").exists() else []
     cmd += [
         "-E",
         "-P",
-        f"-I{PAL_ROOT}/examples",
+        *pal_inc,
         *pp_flags,
         *snap_deps,
         str(src_path),
@@ -246,13 +253,24 @@ def main() -> int:
     compiler_bin = LLVM_CLANGXX if is_cxx else LLVM_CLANG
     sdk = None if has_isysroot else get_macos_sdk()
 
+    # Early pass-through for compiler probe queries (--version, -dumpmachine, -dumpversion, -print-*, --help, -###)
+    probe_only = any(
+        a in ("--version", "-dumpversion", "-dumpmachine", "-###", "--help")
+        or a.startswith("-print-")
+        for a in clang_args
+    ) or (clang_args == ["-v"])
+    if probe_only:
+        return subprocess.run([compiler_bin, *clang_args]).returncode
+
     # Dedicated path for -E / -M / -MM / -fsyntax-only: invoke Clang directly without
     # PGS pass or .i snapshotting so stdout/depfiles match plain Clang identically!
     if preprocess_only:
         cmd = [compiler_bin]
         if sdk:
             cmd += ["-isysroot", sdk]
-        cmd += [f"-I{PAL_ROOT}/examples", *clang_args]
+        if Path(PAL_ROOT, "examples").exists():
+            cmd += [f"-I{PAL_ROOT}/examples"]
+        cmd += clang_args
         if pgs_verbose:
             print("[pgs-cc:preprocess]", " ".join(cmd), file=sys.stderr)
         return subprocess.run(cmd).returncode

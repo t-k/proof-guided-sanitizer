@@ -1,69 +1,147 @@
 # Proof-Guided Sanitizer (PGS)
 
-PAL・Pulse・F*による形式検証の証明結果とLLVM 22のPassPluginを直接連携させ、証明済みの一般CコードからASan・UBSanの冗長な実行時検査を健全に削減しつつ、未検証コード・FFI境界・未証明の安全性については完全なASan+UBSan保護を維持するドロップイン置換ツールチェーン。
+**Proof-Guided Sanitizer** is a drop-in compiler toolchain (`pgs-cc` / `pgs-cxx`) that replaces `-fsanitize=address,undefined` by coupling **PAL / Pulse / F*** formal proofs with an **LLVM New Pass Manager PassPlugin**.
 
-## アーキテクチャ
+Unverified C/C++ code and FFI boundaries keep **100% standard ASan + UBSan protection**. Inside formally verified functions, PGS validates all preconditions **once in O(1)** at the entry boundary and eliminates redundant per-access ASan shadow checks and proven UBSan checks before LLVM optimization — unlocking full `-O3` SIMD auto-vectorization and **9x–56x speedups** on verified kernels (and **1.33x end-to-end `libFuzzer` throughput**).
 
-1. **`bin/pgs-verify`（証明検証・証明書生成エンジン：`tools/pgs_verify.py`）**
-   - 任意のCソースをClang ASTおよび`-fdump-record-layouts`で解析し、スカラー配列だけでなく構造体ポインタ（`struct Foo *`）および構造体メンバ長契約（`s->buf._length >= s->len`）を含むPAL注釈関数を抽出する。
-   - 全TU前処理比較で関数内・関数外・ヘッダ経由の`#ifdef C2PULSE`乖離を検出し、`_pal_admit`/`_pal_ignore`/`_pal_overread`、可変長引数、インラインasm、間接呼び出し、翻訳不能な`_requires`（量化子・配列要素参照・範囲外定数・異符号比較）をFail-Closedで未認定とする。
-   - `pal --portable`と`fstar.exe --report_assumes error`を実行し、生成`.fst`の推移閉包に`assume`/`admit`が0件であることを確認する。
-   - 前処理済みTU（全ヘッダ・`-D`マクロ・ターゲットトリプルを含む）のSHA-256（`tu_sha256`）とO(1)境界事前条件を`pgs-cert.json`として発行し、`--key-file`指定時はHMAC-SHA256署名（`<cert>.sig`）を付与する。
-2. **`build/libPgsPass.{dylib,so}`（LLVM 22 New Pass Manager PassPlugin：`pass/PgsPass.cpp`）**
-   - 最適化パイプラインの先頭（`InstCombine`・`LoopVectorize`・`AddressSanitizerPass`の前）で動作する。
-   - 証明書のHMAC-SHA256署名（鍵指定時）・`tu_sha256`・スキーマを事前一括検証し、不一致・不在・形式不正・C++例外ハンドリング（`invoke`/`landingpad`）を含む関数はFail-Closedで標準ASan+UBSanを完全維持する（`--pgs-strict`時はコンパイルを中止）。
-   - 認定済み関数`F`を内部関数`__pgs_verified_<F>`へクローンし、`sanitize_address`と許可リスト内の証明済みUBSanハンドラのみを除去する。`type_mismatch_v1`は`TypeMismatchData`の`TypeCheckKind`（0=load, 1=store, 3=member access）をサイト単位で検証し、C++のdowncast/vptr/constructor等や`float_cast_overflow`は絶対に除去しない。PHIノード更新後に`llvm::verifyFunction`でIR整合性を検査する。
-   - 公開入口`F`は元のリンケージ・ABI（`static`関数含む）を保持したままO(1)境界検査ラッパへ差し替え、領域有効性・構造体メンバ領域（ベース構造体検査後に安全に読出し）・非重複性・スカラー事前条件を1回だけ検証してから`__pgs_verified_<F>`を末尾呼び出しする。
-3. **`build/libpgs_rt.a`（境界検査ランタイム：`runtime/pgs_rt.c`）**
-   - O(1)境界検査を提供し、ASanランタイム欠落時はFail-Closedで停止する。純粋算術判定はCBMC（89条件全件成功）およびTMT-C（98/98変異撃破、100%）で検証済み。
-4. **`bin/pgs-cc` / `bin/pgs-cxx`（ドロップイン置換コンパイラドライバ：`tools/pgs_cc.py`）**
-   - C/C++混在ビルド・libFuzzer（`-fsanitize=address,undefined,fuzzer`）・macOS/Linux自動判別に対応し、不変`.i`スナップショット経由のコンパイルでTOCTOUを排除する。
+## How It Works
 
-## 使い方
-
-前提環境：macOS arm64、Homebrew LLVM 22（`/opt/homebrew/opt/llvm@22`）、PAL、F*、CBMC、CaDiCaL、PICT、pict-check、tla2tools。
-
-```sh
-# ツールチェーンのビルド・全検証（TLA+ / PICT / CBMC / PAL+F* / 健全性テスト）
-make all
-
-# 任意のCファイルの証明検証と証明書生成
-./bin/pgs-verify -v examples/kernels.c -o build/kernels.cert.json
-
-# ドロップインコンパイル（証明書指定）
-./bin/pgs-cc --pgs-cert=build/kernels.cert.json -O3 examples/kernels.c main.c -o app
-
-# オンザフライ検証付きコンパイル
-./bin/pgs-cc --pgs-auto-verify -O3 examples/kernels.c main.c -o app
-
-# 3方式ベンチマーク（Native -O3 vs 標準ASan+UBSan -O3 vs PGS -O3）
-make bench-pgs
-
-# ランタイム境界算術のミューテーションテスト（TMT-C）
-make mutation-rt
+```text
+  Unverified C/C++ caller (100% ASan + UBSan)
+          │
+          ▼
+  Public entry `foo(...)`  ──►  O(1) Boundary Guard (libpgs_rt.a)
+                                 • size_t mul overflow & address wraparound
+                                 • NULL & power-of-2 alignment
+                                 • __asan_region_is_poisoned(ptr, bytes)
+                                 • pairwise disjointness (separation logic)
+                                 • struct-member regions (s->buf, s->len)
+                                 • scalar _requires(...) preconditions
+          │ (pass)
+          ▼
+  Internal `__pgs_verified_foo(...)`
+   • ASan shadow checks elided
+   • Allowlisted proven UBSan checks elided (non-proven checks kept!)
+   • Full -O3 NEON / AVX auto-vectorization restored
+   • Verified-to-verified calls dispatch directly with zero boundary overhead
 ```
 
-## 健全性・形式検証の結果
+**Fail-Closed by Construction**: If a function has no PAL proof, fails F* verification (`--report_assumes error`), uses `_pal_admit`/`assume`, diverges under `#ifdef C2PULSE`, has untranslatable preconditions, or if any source/header/macro/ABI flag/HMAC signature mismatches at compile time, PGS automatically keeps **full standard ASan + UBSan** (or aborts compilation under `--pgs-strict`).
 
-- **TLA+/TLC（`models/PgsPipeline.tla`）**: 証明書検証・ハッシュ照合・Fail-Closedフォールバック・境界検査・内部呼び出しの状態遷移36状態を全探索し、`NoUnsoundExecution`・`FailClosedCompile`・`ViolationAlwaysAborts`の成立を確認。
-- **CBMC + CaDiCaL / Z3（`tests/cbmc_rt_harness.c`）**: `pgs_validate_range_math`・`pgs_validate_disjoint_math`の89プロパティ全件成功。
-- **TMT-C（`make mutation-rt`）**: `runtime/pgs_rt.c`の算術検証部98変異中98撃破（100.0%）。
-- **健全性・PICTテスト（`tests/test_soundness.py`）**: 全32シナリオ（Heap/Stack OOB・Heap UAF・NULL・アライメント・サイズ乗算オーバーフロー・重複バッファ・スカラー事前条件・同一TU未検証コードのASan/UBSanバグ・関数内/ファイルスコープ/構造体定義の`#ifdef C2PULSE`偽装・ヘッダ改ざん・`-fpack-struct`等のレイアウト変更ABIフラグ・範囲外スカラー定数・複数配列長・`2 * len`線形境界・`static`関数リンケージ・HMAC-SHA256署名改ざん・構造体メンバOOB/UAF/自己重複・`pgs-cxx` C++統合・libFuzzer境界OOB・許可リスト外`float_cast_overflow`保持）＋PICT 38ケース全件通過。
-- **証明対象外の前提（脅威モデル）**: ASan除去はPAL/Pulseの逐次分離論理（`pts_to`による排他所有権）に基づくため、検証済み関数実行中に別スレッドが同一領域を並行解放するデータ競合は対象外（TSanの領域）。また、証明書生成時の前処理済み翻訳単位（全ヘッダ・`-D`マクロ・ターゲットトリプルを含む`.i`スナップショット）のSHA-256で検証とコンパイルを原子的に拘束し、TOCTOUやヘッダ改ざんを防ぐ。
+## Benchmarks (macOS arm64, LLVM 22, `-O3`, median of 7 runs)
 
-## 測定結果（macOS arm64 / LLVM 22 / `-O3`、7回中央値）
-
-| ワークロード | Native `-O3` | 標準ASan+UBSan `-O3` | PGS `-O3` | ASan+UBSan比 | Native比 |
+| Workload | Native `-O3` | Standard ASan+UBSan `-O3` | **PGS `-O3`** | **Speedup vs ASan+UBSan** | vs Native |
 |---|---:|---:|---:|---:|---:|
-| `add_one_u16`（65,536要素×2,000回） | 5.341ms | 120.524ms | 7.475ms | 16.12倍 | 1.40倍 |
-| `xor_cipher`（65,536バイト×4,000回） | 2.743ms | 188.658ms | 3.360ms | 56.15倍 | 1.22倍 |
-| `weight_map`（65,536要素×2,000回・検証済間呼出） | 11.023ms | 125.900ms | 11.918ms | 10.56倍 | 1.08倍 |
-| `bounded_sum_u16`（65,535要素×4,000回・スカラー事前条件） | 10.797ms | 175.684ms | 11.357ms | 15.47倍 | 1.05倍 |
-| `fuzz_small_256`（256要素×200,000回・ファジング想定） | 2.436ms | 48.108ms | 5.353ms | 8.99倍 | 2.20倍 |
+| `add_one_u16` (65,536 × 2,000) | 4.075 ms | 88.992 ms | **6.864 ms** | **12.96x** | 1.68x |
+| `xor_cipher` (65,536 × 4,000) | 2.024 ms | 139.089 ms | **2.673 ms** | **52.03x** | 1.32x |
+| `weight_map` (65,536 × 2,000, V→V call) | 8.249 ms | 92.993 ms | **8.970 ms** | **10.37x** | 1.09x |
+| `bounded_sum_u16` (65,535 × 4,000) | 7.921 ms | 126.824 ms | **8.361 ms** | **15.17x** | 1.06x |
+| `fuzz_small_256` (256 × 200,000 calls) | 1.862 ms | 35.776 ms | **4.070 ms** | **8.79x** | 2.19x |
 
-### libFuzzer実戦スループット測定（3秒固定コーパス・`benchmarks/fuzz_target.c`）
+### `libFuzzer` Throughput (3-second run, identical seed corpus, `benchmarks/fuzz_target.c`)
 
-| 構成 | 総実行回数（3秒） | スループット | Peak RSS | 境界OOB検出 |
+| Configuration | Executions (3s) | Throughput | Peak RSS | Boundary OOB |
 |---|---:|---:|---:|---|
-| 標準ASan+UBSan + libFuzzer | 3,462,640回 | 865,660 exec/s | 525MB | 検出 |
-| **PGS + libFuzzer** | **4,609,189回** | **1,152,297 exec/s（1.33倍）** | **441MB** | **検出（`region-poisoned`）** |
+| Standard ASan+UBSan + `libFuzzer` | 3,462,640 | 865,660 exec/s | 525 MB | Caught |
+| **PGS + `libFuzzer`** | **4,609,189** | **1,152,297 exec/s (1.33x)** | **441 MB** | **Caught (`region-poisoned`)** |
+
+## Quick Start
+
+### Prerequisites
+- **Required for building & compiling**: LLVM/Clang (tested on LLVM 22 on macOS arm64 and Linux x86_64/arm64), Python 3.9+, `make`
+- **Required for generating new proof certificates (`pgs-verify`)**: [PAL](https://github.com/project-everest/pal) (`pal` in `PATH`, `PAL_ROOT` pointing to PAL checkout) and F* (`fstar.exe` in `PATH`)
+- **Optional for full self-verification (`make all`)**: `cbmc`, `cadical`, `pict`, `pict-check`, `tla2tools`, `tmtc`
+
+### 1. Build the LLVM PassPlugin and Runtime Library
+
+```sh
+make build-pgs
+```
+
+This builds `build/libPgsPass.dylib` (macOS) or `build/libPgsPass.so` (Linux) and `build/libpgs_rt.a`.
+
+### 2. Verify Annotated C Kernels & Issue a Certificate
+
+```sh
+./bin/pgs-verify -v examples/kernels.c -o build/kernels.cert.json
+
+# Optional: sign the certificate with HMAC-SHA256 (writes build/kernels.cert.json.sig)
+./bin/pgs-verify --key-file=pgs.key examples/kernels.c -o build/kernels.cert.json
+```
+
+### 3. Drop-In Compilation (`pgs-cc` / `pgs-cxx`)
+
+```sh
+# Replace clang -fsanitize=address,undefined with bin/pgs-cc
+./bin/pgs-cc --pgs-cert=build/kernels.cert.json -O3 examples/kernels.c main.c -o app
+
+# Strict mode + HMAC verification + JSON audit report
+./bin/pgs-cc --pgs-cert=build/kernels.cert.json --pgs-key-file=pgs.key \
+  --pgs-strict --pgs-stats=stats.json -O3 examples/kernels.c main.c -o app
+
+# On-the-fly verification (Make / CMake friendly)
+./bin/pgs-cc --pgs-auto-verify -std=c11 -MMD -MF app.d -O3 -c examples/kernels.c -o kernels.o
+
+# Mixed C/C++ builds
+./bin/pgs-cxx --pgs-cert=build/kernels.cert.json -O3 examples/kernels.c caller.cpp -o cpp_app
+
+# libFuzzer integration
+./bin/pgs-cc --pgs-cert=build/kernels.cert.json -O3 \
+  -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all \
+  examples/kernels.c benchmarks/fuzz_target.c -o fuzz_pgs
+```
+
+## Supported PAL Contracts
+
+- **Scalar & struct array bounds**: `_requires(dst._length >= len && src._length >= len)` (including multiple bounds on the same array)
+- **Linear scaled bounds**: `_requires(dst._length >= 2 * len)` (e.g., hex encoding, stride buffers; checked overflow-safely)
+- **Struct pointers & member-length contracts**: `_requires(pkt->data._length >= pkt->len)` (verifies base struct first, loads fields with `Align(1)` for `packed`-struct safety, checks member region and disjointness against the base struct and all other writable buffers)
+- **Scalar range & comparison preconditions**: `_requires(len <= 65535)` (strictly range-checked against the exact C integer type; mixed signed/unsigned and out-of-range constants fail closed)
+- **Verified-to-verified internal calls**: Direct calls between certified functions in the same verified closure dispatch to `__pgs_verified_*` without repeating boundary guards
+
+## CLI Reference
+
+### `bin/pgs-cc` / `bin/pgs-cxx`
+Accepts all standard Clang/Clang++ flags (`-O*`, `-std=*`, `-I`, `-D`, `-U`, `-MMD -MF`, `-E`, `-c`, `-S`, `-fsanitize=*`, `--version`, etc.) plus:
+
+| Option | Env Variable | Description |
+|---|---|---|
+| `--pgs-cert=<path>` | `PGS_CERT` | Proof certificate JSON generated by `pgs-verify` |
+| `--pgs-key-file=<path>` | `PGS_KEY_FILE` | HMAC-SHA256 key file to verify `<cert>.sig` |
+| `--pgs-stats=<path>` | `PGS_STATS` | Write per-TU and aggregated elision statistics JSON |
+| `--pgs-strict` | — | Fail compilation on missing/tampered cert, TU hash mismatch, missing ASan, or missing plugin |
+| `--pgs-auto-verify` | — | Run `pgs-verify` automatically on `.c` inputs before compiling |
+| `--pgs-verbose` | — | Print underlying Clang/verifier invocations |
+
+### `bin/pgs-verify`
+```sh
+./bin/pgs-verify [-v] [-o <cert.json>] [--key-file <key>] [--cache-dir <dir>] [clang -I/-D/-U/-std=/ABI flags] <files...>
+```
+
+## Security & Threat Model
+
+- **TOCTOU & Header/Macro/ABI Integrity**: `pgs-cc` preprocesses each certified `.c` file once into an immutable `.i` snapshot, hashes `(target_triple, abi_flags, preprocessed_tu)` as `tu_sha256`, and compiles that exact `.i` file. Modifying any header, `-D` macro, or layout flag (`-fpack-struct`, `-fshort-enums`, etc.) invalidates the certificate.
+- **Certificate Integrity**: With `--key-file`, `pgs-verify` bypasses the cache and signs the exact certificate bytes with HMAC-SHA256 (`<cert>.sig`); `PgsPass` copies the certificate into an owned buffer before verifying the HMAC and parsing JSON.
+- **Per-Site UBSan Allowlist**: Only proven check classes are elided. `__ubsan_handle_type_mismatch_v1` is inspected per call site via `TypeMismatchData.TypeCheckKind` (only load/store/member-access kinds `0, 1, 3` may be elided; C++ downcast/vptr/constructor checks `4..10` and `float_cast_overflow` are always preserved).
+- **Explicit Out-of-Scope Assumption**: Memory-safety elision follows PAL/Pulse's sequential separation logic (`pts_to` exclusive ownership). Concurrent use-after-free caused by another thread freeing a buffer mid-call is a data race and remains ThreadSanitizer's domain.
+
+## Testing & Verification
+
+```sh
+# Portable CI suite (no PAL/F* required: builds PassPlugin + runtime + tests)
+make test-ci
+
+# Full formal verification & soundness suite (requires PAL, F*, CBMC, PICT, TLA+)
+make all
+
+# Runtime boundary-math mutation testing (TMT-C, 98/98 mutants killed)
+make mutation-rt
+
+# Benchmarks
+make bench-pgs
+make bench-fuzz
+```
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

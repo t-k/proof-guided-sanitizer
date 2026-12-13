@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install LLVM/Clang and CBMC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm-dev cbmc
+      - name: Build and run portable CI test suite
+        run: |
+          make test-ci
+      - name: Verify runtime boundary arithmetic with CBMC
+        run: |
+          cbmc -DPGS_NO_ASAN_LINK -Iruntime tests/cbmc_rt_harness.c runtime/pgs_rt.c \
+            --function cbmc_check_rt --unsigned-overflow-check --signed-overflow-check \
+            --pointer-check --bounds-check
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Homebrew LLVM
+        run: |
+          brew install llvm
+      - name: Build and run portable CI test suite
+        run: |
+          LLVM_ROOT="$(brew --prefix llvm)"
+          make LLVM_ROOT="$LLVM_ROOT" test-ci
