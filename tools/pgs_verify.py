@@ -10,6 +10,7 @@ pgs-cert.json certificate for libPgsPass.dylib.
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -20,7 +21,13 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-LLVM_CLANG = os.environ.get("PGS_CLANG", "/opt/homebrew/opt/llvm@22/bin/clang")
+IS_DARWIN = sys.platform == "darwin"
+DEFAULT_LLVM_CLANG = (
+    "/opt/homebrew/opt/llvm@22/bin/clang"
+    if IS_DARWIN and Path("/opt/homebrew/opt/llvm@22/bin/clang").exists()
+    else (shutil.which("clang") or "clang")
+)
+LLVM_CLANG = os.environ.get("PGS_CLANG", DEFAULT_LLVM_CLANG)
 PAL_BIN = os.environ.get("PGS_PAL", shutil.which("pal") or "pal")
 FSTAR_BIN = os.environ.get("PGS_FSTAR", shutil.which("fstar.exe") or "fstar.exe")
 PAL_ROOT = os.environ.get(
@@ -121,15 +128,77 @@ def strip_qualifiers(t: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
-def parse_pointer_type(qual_type: str, desugared: str) -> Optional[Tuple[bool, int, int]]:
+def dump_record_layouts(src_path: Path, extra_flags: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Use Clang -fdump-record-layouts to get exact sizeof, align, and field offsets for all structs."""
+    sdk = get_macos_sdk()
+    cmd = [LLVM_CLANG]
+    if sdk:
+        cmd += ["-isysroot", sdk]
+    cmd += [
+        "-S",
+        "-emit-llvm",
+        "-o",
+        os.devnull,
+        "-Xclang",
+        "-fdump-record-layouts",
+        f"-I{PAL_ROOT}/examples",
+        *extra_flags,
+        str(src_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    layouts: Dict[str, Dict[str, Any]] = {}
+    if res.returncode != 0:
+        return layouts
+
+    lines = res.stdout.splitlines()
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() == "*** Dumping AST Record Layout":
+            i += 1
+            if i >= len(lines):
+                break
+            m_hdr = re.match(r"^\s*0\s*\|\s*struct\s+([A-Za-z_]\w*)\s*$", lines[i])
+            if not m_hdr:
+                i += 1
+                continue
+            sname = m_hdr.group(1)
+            fields: Dict[str, Dict[str, Any]] = {}
+            sz = 0
+            al = 0
+            i += 1
+            while i < len(lines):
+                ln = lines[i]
+                m_end = re.search(r"\[sizeof=(\d+),\s*(?:dsize=\d+,\s*)?align=(\d+)\]", ln)
+                if m_end:
+                    sz = int(m_end.group(1))
+                    al = int(m_end.group(2))
+                    break
+                # Only match direct fields of this struct (exact 3 spaces after '|': 1 sep + 2 indent; nested fields have >=5)
+                m_fld = re.match(r"^\s*(\d+)\s*\|\s{3}([^ ].+?)\s+([A-Za-z_]\w*)\s*$", ln)
+                if m_fld:
+                    fields[m_fld.group(3)] = {
+                        "offset": int(m_fld.group(1)),
+                        "type": m_fld.group(2).strip(),
+                    }
+                i += 1
+            if sz > 0 and al > 0:
+                layouts[sname] = {"sizeof": sz, "align": al, "fields": fields}
+        i += 1
+    return layouts
+
+
+def parse_pointer_type(
+    qual_type: str,
+    desugared: str,
+    record_layouts: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[Tuple[bool, int, int, Optional[str]]]:
     """
-    Returns (is_const_pointee, elem_size, elem_align) if pointer to known scalar,
-    or None if not a pointer (or unsupported pointee type).
+    Returns (is_const_pointee, elem_size, elem_align, struct_name_or_None)
+    if pointer to known scalar or known struct, or None if unsupported.
     """
     for candidate in (qual_type, desugared):
         s = candidate.strip()
         if not s.endswith("*"):
-            # Could have 'const' after '*', e.g. 'int *const'
             m = re.match(r"^(.*)\*\s*(const|restrict|volatile|\s)*$", s)
             if not m:
                 continue
@@ -140,7 +209,12 @@ def parse_pointer_type(qual_type: str, desugared: str) -> Optional[Tuple[bool, i
         base = strip_qualifiers(pointee)
         if base in SCALAR_TYPES:
             sz, al, _ = SCALAR_TYPES[base]
-            return (is_const, sz, al)
+            return (is_const, sz, al, None)
+        if record_layouts:
+            sname = base[7:].strip() if base.startswith("struct ") else base
+            if sname in record_layouts:
+                rl = record_layouts[sname]
+                return (is_const, rl["sizeof"], rl["align"], sname)
     return None
 
 
@@ -488,10 +562,12 @@ def run_pal_and_fstar(
     cache_root: Path,
     tu_sha: str,
     tool_fp: str,
+    use_cache: bool = True,
 ) -> Tuple[bool, str]:
     """
     Runs `pal --portable --only-function ...` and `fstar.exe --report_assumes error`
-    on the given function(s). Uses content-addressed cache keyed by TU SHA-256 + tool versions.
+    on the given function(s). Uses content-addressed cache keyed by TU SHA-256 + tool versions
+    (bypassed when issuing HMAC-signed certificates).
     """
     key_input = json.dumps(
         {
@@ -505,7 +581,7 @@ def run_pal_and_fstar(
     )
     cache_key = hashlib.sha256(key_input.encode()).hexdigest()[:24]
     cache_marker = cache_root / f"ok_{cache_key}.json"
-    if cache_marker.exists():
+    if use_cache and cache_marker.exists():
         return True, "cached"
 
     cache_root.mkdir(parents=True, exist_ok=True)
@@ -585,7 +661,11 @@ def run_pal_and_fstar(
 
 
 def verify_file(
-    src_path: Path, extra_flags: List[str], cache_root: Path, verbose: bool
+    src_path: Path,
+    extra_flags: List[str],
+    cache_root: Path,
+    verbose: bool,
+    use_cache: bool = True,
 ) -> Dict[str, Any]:
     real_path = src_path.resolve()
     src_bytes = real_path.read_bytes()
@@ -601,17 +681,20 @@ def verify_file(
     tu_sha = hashlib.sha256((target_triple + "\n" + pp_build).encode("utf-8")).hexdigest()
 
     ast = run_clang_ast(real_path, extra_flags)
+    record_layouts = dump_record_layouts(real_path, extra_flags)
 
     # Collect all defined function names and check for separate forward declarations with AnnotateAttr
     defined_names: Set[str] = set()
     fwd_annotated_names: Set[str] = set()
     current_file = str(real_path)
     for decl in ast.get("inner", []):
-        if decl.get("kind") != "FunctionDecl":
-            continue
         loc = decl.get("loc", {})
         if "file" in loc:
             current_file = str(Path(loc["file"]).resolve())
+        elif "expansionLoc" in loc and "file" in loc["expansionLoc"]:
+            current_file = str(Path(loc["expansionLoc"]["file"]).resolve())
+        if decl.get("kind") != "FunctionDecl":
+            continue
         if current_file != str(real_path):
             continue
         inner = decl.get("inner", [])
@@ -634,11 +717,13 @@ def verify_file(
 
     current_file = str(real_path)
     for decl in ast.get("inner", []):
-        if decl.get("kind") != "FunctionDecl":
-            continue
         loc = decl.get("loc", {})
         if "file" in loc:
             current_file = str(Path(loc["file"]).resolve())
+        elif "expansionLoc" in loc and "file" in loc["expansionLoc"]:
+            current_file = str(Path(loc["expansionLoc"]["file"]).resolve())
+        if decl.get("kind") != "FunctionDecl":
+            continue
         if current_file != str(real_path):
             continue
         # Only definitions (must have a CompoundStmt body)
@@ -715,7 +800,7 @@ def verify_file(
             t_obj = c.get("type", {})
             qt = t_obj.get("qualType", "")
             dt = t_obj.get("desugaredQualType", qt)
-            ptr_info = parse_pointer_type(qt, dt)
+            ptr_info = parse_pointer_type(qt, dt, record_layouts)
 
             # Check param-level PAL annotations in signature around parameter name
             p_is_array = bool(
@@ -738,10 +823,11 @@ def verify_file(
                 "is_nullable": p_is_nullable,
             }
             if ptr_info is not None:
-                is_const, elem_size, elem_align = ptr_info
+                is_const, elem_size, elem_align, struct_name = ptr_info
                 p_entry["is_write"] = (not is_const) or p_is_mutable
                 p_entry["elem_size"] = elem_size
                 p_entry["align"] = elem_align
+                p_entry["struct_name"] = struct_name
             elif "*" in qt or "*" in dt:
                 param_err = f"unsupported_pointer_type:{pname}:{qt}"
                 break
@@ -774,6 +860,7 @@ def verify_file(
 
         # Support MULTIPLE length constraints per array parameter (never overwrite!)
         array_len_map: Dict[str, List[Tuple[str, int]]] = {}
+        member_regions: List[Dict[str, Any]] = []
         scalar_preconds: List[Dict[str, Any]] = []
         req_err: Optional[str] = None
 
@@ -782,6 +869,71 @@ def verify_file(
                 conj = unwrap_parens(conj)
                 if not conj:
                     continue
+                # Pattern 0: struct member array length: s->buf._length >= s->len | param | const
+                m_mlen = re.match(
+                    r"^([A-Za-z_]\w*)->([A-Za-z_]\w*)\._length\s*(>=|==)\s*([A-Za-z_0-9]+(?:->[A-Za-z_]\w*)?)$",
+                    conj,
+                )
+                if m_mlen:
+                    base_name, fld_name, rhs_tok = m_mlen.group(1), m_mlen.group(2), m_mlen.group(4)
+                    if base_name not in param_by_name or not param_by_name[base_name].get("struct_name"):
+                        req_err = f"unknown_struct_in_requires:{conj}"
+                        break
+                    bp = param_by_name[base_name]
+                    rl = record_layouts.get(bp["struct_name"], {})
+                    fld_info = rl.get("fields", {}).get(fld_name)
+                    if not fld_info:
+                        req_err = f"unknown_field_in_requires:{conj}"
+                        break
+                    fptr = parse_pointer_type(fld_info["type"], fld_info["type"], record_layouts)
+                    if not fptr:
+                        req_err = f"unsupported_member_ptr_type:{conj}:{fld_info['type']}"
+                        break
+                    f_is_const, f_esize, f_align, _ = fptr
+                    mc: Dict[str, Any] = {
+                        "base_param": bp["index"],
+                        "ptr_field_offset": fld_info["offset"],
+                        "field_name": f"{base_name}->{fld_name}",
+                        "elem_size": f_esize,
+                        "align": f_align,
+                        "is_write": not f_is_const,
+                        "allow_null_when_empty": True,
+                    }
+                    cval = parse_int_const(rhs_tok)
+                    if cval is not None and cval >= 0:
+                        mc["len_kind"] = "const"
+                        mc["len_const"] = cval
+                    elif "->" in rhs_tok:
+                        lb_name, lf_name = rhs_tok.split("->", 1)
+                        if lb_name not in param_by_name or not param_by_name[lb_name].get("struct_name"):
+                            req_err = f"unknown_len_struct:{conj}"
+                            break
+                        lbp = param_by_name[lb_name]
+                        lrl = record_layouts.get(lbp["struct_name"], {})
+                        lf_info = lrl.get("fields", {}).get(lf_name)
+                        if not lf_info:
+                            req_err = f"unknown_len_field:{conj}"
+                            break
+                        lbounds = int_type_bounds(lf_info["type"], lf_info["type"])
+                        if not lbounds:
+                            req_err = f"unsupported_len_field_type:{conj}:{lf_info['type']}"
+                            break
+                        lbase = strip_qualifiers(lf_info["type"])
+                        lbits = SCALAR_TYPES[lbase][0] * 8
+                        mc["len_kind"] = "member"
+                        mc["len_base_param"] = lbp["index"]
+                        mc["len_field_offset"] = lf_info["offset"]
+                        mc["len_field_bits"] = lbits
+                        mc["len_field_signed"] = lbounds[2]
+                    elif rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"]:
+                        mc["len_kind"] = "param"
+                        mc["len_param"] = param_by_name[rhs_tok]["index"]
+                    else:
+                        req_err = f"unsupported_member_len_rhs:{conj}"
+                        break
+                    member_regions.append(mc)
+                    continue
+
                 # Pattern 1: p._length >= N  or  p._length == N  or  N <= p._length
                 m_len1 = re.match(
                     r"^([A-Za-z_]\w*)\._length\s*(>=|==)\s*([A-Za-z_0-9]+)$", conj
@@ -933,6 +1085,7 @@ def verify_file(
         candidates[fn_name] = {
             "param_count": len(params),
             "regions": regions,
+            "member_regions": member_regions,
             "disjoint_pairs": disjoint_pairs,
             "scalar_preconds": scalar_preconds,
             "direct_callees": ast_info["direct_callees"],
@@ -957,7 +1110,7 @@ def verify_file(
                         stack.append(callee)
 
         ok, detail = run_pal_and_fstar(
-            real_path, sorted(closure), extra_flags, cache_root, tu_sha, tool_fp
+            real_path, sorted(closure), extra_flags, cache_root, tu_sha, tool_fp, use_cache=use_cache
         )
         if not ok:
             results[fn_name] = {"status": "unverified", "reason": detail}
@@ -978,6 +1131,7 @@ def verify_file(
             "param_count": meta["param_count"],
             "proven_classes": proven_classes,
             "regions": meta["regions"],
+            "member_regions": meta["member_regions"],
             "disjoint_pairs": meta["disjoint_pairs"],
             "scalar_preconds": meta["scalar_preconds"],
             "verification_detail": detail,
@@ -1009,6 +1163,7 @@ def main() -> int:
     ap.add_argument("-I", action="append", default=[], dest="includes", help="Include dirs")
     ap.add_argument("-D", action="append", default=[], dest="defines", help="Preprocessor defines")
     ap.add_argument("--cache-dir", default=".pgs-cache", help="Verification cache directory")
+    ap.add_argument("--key-file", default=os.environ.get("PGS_KEY_FILE", ""), help="Optional HMAC-SHA256 key file to sign <out>.sig")
     ap.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
     args = ap.parse_args()
 
@@ -1018,22 +1173,38 @@ def main() -> int:
     for d in args.defines:
         extra_flags.append(f"-D{d}")
 
+    key_bytes: Optional[bytes] = None
+    if args.key_file:
+        key_bytes = Path(args.key_file).read_bytes().strip()
+        if not key_bytes:
+            print("pgs-verify error: --key-file is empty", file=sys.stderr)
+            return 1
+
     cache_root = Path(args.cache_dir).resolve()
     cert: Dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "verifier": "pgs-verify",
         "files": {},
     }
 
+    # Bypass cache when issuing HMAC-signed certificates so signatures only attest live runs.
+    use_cache = key_bytes is None
     for f in args.files:
         p = Path(f).resolve()
         if args.verbose:
             print(f"[pgs-verify] analyzing {p}", file=sys.stderr)
-        cert["files"][str(p)] = verify_file(p, extra_flags, cache_root, args.verbose)
+        cert["files"][str(p)] = verify_file(p, extra_flags, cache_root, args.verbose, use_cache=use_cache)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(cert, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    cert_text = json.dumps(cert, indent=2, sort_keys=True) + "\n"
+    out_path.write_text(cert_text, encoding="utf-8")
+    if key_bytes is not None:
+        sig_hex = hmac.new(key_bytes, cert_text.encode("utf-8"), hashlib.sha256).hexdigest()
+        sig_path = Path(str(out_path) + ".sig")
+        sig_path.write_text(sig_hex + "\n", encoding="utf-8")
+        if args.verbose:
+            print(f"[pgs-verify] signed {sig_path} (HMAC-SHA256)", file=sys.stderr)
     if args.verbose:
         print(f"[pgs-verify] wrote {out_path}", file=sys.stderr)
     return 0

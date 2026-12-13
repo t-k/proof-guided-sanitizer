@@ -1,15 +1,30 @@
+UNAME_S := $(shell uname -s)
 CLANG ?= /usr/bin/clang
+ifeq ($(UNAME_S),Darwin)
 LLVM_ROOT ?= /opt/homebrew/opt/llvm@22
 LLVM_CLANG ?= $(LLVM_ROOT)/bin/clang
 LLVM_CLANGXX ?= $(LLVM_ROOT)/bin/clang++
 LLVM_CONFIG ?= $(LLVM_ROOT)/bin/llvm-config
-PAL_ROOT ?= $(HOME)/.local/share/toolchains/pal
 MACOS_SDK := $(shell xcrun --show-sdk-path 2>/dev/null)
 SYSROOT_FLAG := $(if $(MACOS_SDK),-isysroot $(MACOS_SDK),)
+PLUGIN_EXT := dylib
+PLUGIN_LDFLAGS := -Wl,-undefined,dynamic_lookup
+CXX_STDLIB := -stdlib=libc++
+else
+LLVM_CLANG ?= clang
+LLVM_CLANGXX ?= clang++
+LLVM_CONFIG ?= llvm-config
+SYSROOT_FLAG :=
+PLUGIN_EXT := so
+PLUGIN_LDFLAGS :=
+CXX_STDLIB :=
+endif
+PAL_ROOT ?= $(HOME)/.local/share/toolchains/pal
+PASS_PLUGIN := build/libPgsPass.$(PLUGIN_EXT)
 
 export CLANG
 
-.PHONY: all build-pgs verify-pgs test-pgs bench-pgs cbmc-rt tla pict mutation-rt check auto bench mutation mutation-array clean
+.PHONY: all build-pgs verify-pgs test-pgs bench-pgs bench-fuzz cbmc-rt tla pict mutation-rt check auto bench mutation mutation-array clean
 
 all: build-pgs tla pict cbmc-rt verify-pgs test-pgs
 
@@ -18,15 +33,15 @@ build/libpgs_rt.a: runtime/pgs_rt.c runtime/pgs_rt.h
 	$(LLVM_CLANG) $(SYSROOT_FLAG) -std=c11 -O3 -Wall -Wextra -Werror -Iruntime -c runtime/pgs_rt.c -o build/pgs_rt.o
 	ar rcs $@ build/pgs_rt.o
 
-build/libPgsPass.dylib: pass/PgsPass.cpp
+$(PASS_PLUGIN): pass/PgsPass.cpp
 	mkdir -p build
-	$(LLVM_CLANGXX) $(SYSROOT_FLAG) -std=c++17 -stdlib=libc++ -fno-exceptions \
+	$(LLVM_CLANGXX) $(SYSROOT_FLAG) -std=c++17 $(CXX_STDLIB) -fno-exceptions \
 		-isystem "$$($(LLVM_CONFIG) --includedir)" -shared -fPIC -O2 -Wall -Wextra -Werror \
 		pass/PgsPass.cpp \
-		$$($(LLVM_CONFIG) --ldflags) -Wl,-undefined,dynamic_lookup \
+		$$($(LLVM_CONFIG) --ldflags) $(PLUGIN_LDFLAGS) \
 		-o $@
 
-build-pgs: build/libpgs_rt.a build/libPgsPass.dylib
+build-pgs: build/libpgs_rt.a $(PASS_PLUGIN)
 
 tla:
 	mkdir -p build/tla
@@ -43,7 +58,7 @@ cbmc-rt:
 		--pointer-check --bounds-check --external-sat-solver /opt/homebrew/bin/cadical
 
 verify-pgs: build-pgs
-	./bin/pgs-verify -v examples/kernels.c -o build/kernels.cert.json
+	PGS_CLANG=$(LLVM_CLANG) ./bin/pgs-verify -v examples/kernels.c -o build/kernels.cert.json
 
 test-pgs: build-pgs pict verify-pgs
 	$(LLVM_CLANG) $(SYSROOT_FLAG) -std=c11 -O2 -Wall -Wextra -Werror -DPGS_NO_ASAN_LINK -Iruntime tests/test_rt_math.c runtime/pgs_rt.c -o build/test_rt_math
@@ -57,6 +72,16 @@ bench-pgs: build-pgs verify-pgs
 	@echo "=== NATIVE -O3 ===" && ./build/bench_native
 	@echo "=== ASAN+UBSAN -O3 ===" && ./build/bench_asan
 	@echo "=== PGS (Proof-Guided Sanitizer) -O3 ===" && ./build/bench_pgs
+
+bench-fuzz: build-pgs verify-pgs
+	$(LLVM_CLANG) $(SYSROOT_FLAG) -I$(PAL_ROOT)/examples -O3 -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_asan
+	./bin/pgs-cc --pgs-cert=build/kernels.cert.json -O3 -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_pgs
+	@echo "=== libFuzzer + Standard ASan+UBSan (1,000,000 runs) ==="
+	./build/fuzz_asan -runs=1000000 -max_len=1024 -print_final_stats=1 > build/fuzz_asan.log 2>&1
+	grep -E "DONE|exec/s|stat::" build/fuzz_asan.log
+	@echo "=== libFuzzer + Proof-Guided Sanitizer (1,000,000 runs) ==="
+	./build/fuzz_pgs -runs=1000000 -max_len=1024 -print_final_stats=1 > build/fuzz_pgs.log 2>&1
+	grep -E "DONE|exec/s|stat::" build/fuzz_pgs.log
 
 mutation-rt:
 	mkdir -p build

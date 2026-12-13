@@ -24,6 +24,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,11 @@ static cl::opt<std::string> PgsSourceFile(
 static cl::opt<std::string> PgsTuSha256(
     "pgs-tu-sha256",
     cl::desc("Preprocessed translation-unit SHA-256 computed by pgs-cc"),
+    cl::init(""));
+
+static cl::opt<std::string> PgsKeyFile(
+    "pgs-key-file",
+    cl::desc("Optional HMAC-SHA256 key file to verify <pgs-cert>.sig"),
     cl::init(""));
 
 static cl::opt<std::string> PgsStatsPath(
@@ -82,12 +88,30 @@ struct ScalarPrecond {
     std::string Text;
 };
 
+struct MemberRegionCheck {
+    unsigned BaseParam = 0;
+    uint64_t PtrFieldOffset = 0;
+    std::string FieldName;
+    std::string LenKind; // "param" | "const" | "member"
+    unsigned LenParam = 0;
+    uint64_t LenConst = 0;
+    unsigned LenBaseParam = 0;
+    uint64_t LenFieldOffset = 0;
+    unsigned LenFieldBits = 64;
+    bool LenFieldSigned = false;
+    uint64_t ElemSize = 1;
+    uint64_t Align = 1;
+    bool IsWrite = false;
+    bool AllowNullWhenEmpty = true;
+};
+
 struct FuncCert {
     std::string Name;
     bool Verified = false;
     unsigned ParamCount = 0;
     StringSet<> ProvenClasses;
     std::vector<RegionCheck> Regions;
+    std::vector<MemberRegionCheck> MemberRegions;
     std::vector<DisjointPair> DisjointPairs;
     std::vector<ScalarPrecond> ScalarPreconds;
 };
@@ -119,6 +143,69 @@ std::string toLowerHex(ArrayRef<uint8_t> Bytes) {
         Out.push_back(Hex[B & 0xF]);
     }
     return Out;
+}
+
+std::string computeHmacSha256Hex(StringRef Key, StringRef Data) {
+    constexpr size_t BlockSize = 64;
+    uint8_t KeyBlock[BlockSize] = {0};
+    if (Key.size() > BlockSize) {
+        auto KH = SHA256::hash(arrayRefFromStringRef(Key));
+        std::memcpy(KeyBlock, KH.data(), KH.size());
+    } else {
+        std::memcpy(KeyBlock, Key.data(), Key.size());
+    }
+    uint8_t Ipad[BlockSize];
+    uint8_t Opad[BlockSize];
+    for (size_t i = 0; i < BlockSize; ++i) {
+        Ipad[i] = KeyBlock[i] ^ 0x36;
+        Opad[i] = KeyBlock[i] ^ 0x5c;
+    }
+    SHA256 Inner;
+    Inner.update(ArrayRef<uint8_t>(Ipad, BlockSize));
+    Inner.update(arrayRefFromStringRef(Data));
+    auto InnerHash = Inner.final();
+
+    SHA256 Outer;
+    Outer.update(ArrayRef<uint8_t>(Opad, BlockSize));
+    Outer.update(InnerHash);
+    auto OuterHash = Outer.final();
+    return toLowerHex(OuterHash);
+}
+
+bool constantTimeHexEqual(StringRef A, StringRef B) {
+    if (A.size() != B.size())
+        return false;
+    uint8_t Diff = 0;
+    for (size_t i = 0; i < A.size(); ++i)
+        Diff |= static_cast<uint8_t>(A[i] ^ B[i]);
+    return Diff == 0;
+}
+
+bool verifyCertHmac(StringRef CertPath, StringRef CertBytes, StringRef KeyFile,
+                    std::string &ErrMsg) {
+    auto KeyBuf = MemoryBuffer::getFile(KeyFile);
+    if (!KeyBuf) {
+        ErrMsg = "could not read HMAC key file: " + KeyFile.str();
+        return false;
+    }
+    StringRef Key = (*KeyBuf)->getBuffer().trim();
+    if (Key.empty()) {
+        ErrMsg = "HMAC key file is empty";
+        return false;
+    }
+    std::string SigPath = (CertPath + ".sig").str();
+    auto SigBuf = MemoryBuffer::getFile(SigPath);
+    if (!SigBuf) {
+        ErrMsg = "missing detached signature file: " + SigPath;
+        return false;
+    }
+    StringRef ExpectedSig = (*SigBuf)->getBuffer().trim();
+    std::string ActualSig = computeHmacSha256Hex(Key, CertBytes);
+    if (!constantTimeHexEqual(ExpectedSig, ActualSig)) {
+        ErrMsg = "HMAC-SHA256 signature mismatch for certificate: " + CertPath.str();
+        return false;
+    }
+    return true;
 }
 
 bool computeFileSha256(StringRef Path, std::string &OutHex) {
@@ -206,6 +293,65 @@ bool parseFuncCert(StringRef Name, const json::Object &Obj, FuncCert &Out) {
         Out.Regions.push_back(std::move(RC));
     }
 
+    // If member_regions key exists, it MUST be a valid array (fail-closed on wrong type).
+    if (Obj.get("member_regions") && !Obj.getArray("member_regions"))
+        return false;
+    if (const json::Array *MRegions = Obj.getArray("member_regions")) {
+        for (const json::Value &MV : *MRegions) {
+            const json::Object *MO = MV.getAsObject();
+            if (!MO)
+                return false;
+            MemberRegionCheck MC;
+            auto BaseP = MO->getInteger("base_param");
+            auto PtrOff = MO->getInteger("ptr_field_offset");
+            auto FName = MO->getString("field_name");
+            auto LKind = MO->getString("len_kind");
+            auto ESize = MO->getInteger("elem_size");
+            auto Align = MO->getInteger("align");
+            auto IsW = MO->getBoolean("is_write");
+            auto AllowNull = MO->getBoolean("allow_null_when_empty");
+            if (!BaseP || !PtrOff || !FName || !LKind || !ESize || !Align || !IsW || !AllowNull)
+                return false;
+            if (*BaseP < 0 || *PtrOff < 0 || *ESize <= 0 || *Align <= 0 || ((*Align & (*Align - 1)) != 0))
+                return false;
+            MC.BaseParam = static_cast<unsigned>(*BaseP);
+            MC.PtrFieldOffset = static_cast<uint64_t>(*PtrOff);
+            MC.FieldName = FName->str();
+            MC.LenKind = LKind->str();
+            MC.ElemSize = static_cast<uint64_t>(*ESize);
+            MC.Align = static_cast<uint64_t>(*Align);
+            MC.IsWrite = *IsW;
+            MC.AllowNullWhenEmpty = *AllowNull;
+            if (MC.LenKind == "param") {
+                auto LP = MO->getInteger("len_param");
+                if (!LP || *LP < 0)
+                    return false;
+                MC.LenParam = static_cast<unsigned>(*LP);
+            } else if (MC.LenKind == "const") {
+                auto LC = MO->getInteger("len_const");
+                if (!LC || *LC < 0)
+                    return false;
+                MC.LenConst = static_cast<uint64_t>(*LC);
+            } else if (MC.LenKind == "member") {
+                auto LBP = MO->getInteger("len_base_param");
+                auto LOff = MO->getInteger("len_field_offset");
+                auto LBits = MO->getInteger("len_field_bits");
+                auto LSgn = MO->getBoolean("len_field_signed");
+                if (!LBP || !LOff || !LBits || !LSgn || *LBP < 0 || *LOff < 0)
+                    return false;
+                if (*LBits != 8 && *LBits != 16 && *LBits != 32 && *LBits != 64)
+                    return false;
+                MC.LenBaseParam = static_cast<unsigned>(*LBP);
+                MC.LenFieldOffset = static_cast<uint64_t>(*LOff);
+                MC.LenFieldBits = static_cast<unsigned>(*LBits);
+                MC.LenFieldSigned = *LSgn;
+            } else {
+                return false;
+            }
+            Out.MemberRegions.push_back(std::move(MC));
+        }
+    }
+
     for (const json::Value &PV : *Pairs) {
         const json::Object *PO = PV.getAsObject();
         if (!PO)
@@ -256,14 +402,21 @@ bool parseFuncCert(StringRef Name, const json::Object &Obj, FuncCert &Out) {
     return true;
 }
 
-bool loadFileCert(StringRef CertPath, StringRef RealSourcePath, FileCert &Out,
-                  std::string &ErrMsg) {
+bool loadFileCert(StringRef CertPath, StringRef RealSourcePath,
+                  StringRef KeyFile, FileCert &Out, std::string &ErrMsg) {
     auto BufOrErr = MemoryBuffer::getFile(CertPath);
     if (!BufOrErr) {
         ErrMsg = "could not open certificate: " + CertPath.str();
         return false;
     }
-    auto Parsed = json::parse((*BufOrErr)->getBuffer());
+    // Copy into an owned immutable buffer so HMAC verification and JSON parsing
+    // operate on the exact same bytes (no mmap TOCTOU).
+    std::string CertBytes = (*BufOrErr)->getBuffer().str();
+    if (!KeyFile.empty()) {
+        if (!verifyCertHmac(CertPath, CertBytes, KeyFile, ErrMsg))
+            return false;
+    }
+    auto Parsed = json::parse(CertBytes);
     if (!Parsed) {
         ErrMsg = "invalid JSON in certificate: " + toString(Parsed.takeError());
         return false;
@@ -274,7 +427,7 @@ bool loadFileCert(StringRef CertPath, StringRef RealSourcePath, FileCert &Out,
         return false;
     }
     auto Version = Root->getInteger("schema_version");
-    if (!Version || *Version != 1) {
+    if (!Version || (*Version != 1 && *Version != 2)) {
         ErrMsg = "unsupported certificate schema_version";
         return false;
     }
@@ -384,6 +537,26 @@ bool isSafeHandlerBlock(const BasicBlock &BB, const CallBase *HandlerCall) {
     return true;
 }
 
+bool isAllowedTypeMismatchSite(const CallBase *CB) {
+    // Clang TypeMismatchData layout: { SourceLocation, TypeDescriptor*, i8 LogAlign, i8 TypeCheckKind }
+    // TypeCheckKind: 0=load, 1=store, 3=member access (all proven by PAL+boundary).
+    // Kinds 4..10 (C++ downcast/vptr/constructor/dynamic) MUST NEVER be elided!
+    if (CB->arg_size() < 1)
+        return false;
+    const Value *DataArg = CB->getArgOperand(0)->stripPointerCasts();
+    const auto *GV = dyn_cast<GlobalVariable>(DataArg);
+    if (!GV || !GV->hasInitializer())
+        return false;
+    const auto *CS = dyn_cast<ConstantStruct>(GV->getInitializer());
+    if (!CS || CS->getNumOperands() < 4)
+        return false;
+    const auto *KindCI = dyn_cast<ConstantInt>(CS->getOperand(3));
+    if (!KindCI)
+        return false;
+    uint64_t Kind = KindCI->getZExtValue();
+    return Kind == 0 || Kind == 1 || Kind == 3;
+}
+
 void eliminateProvenUbsanChecks(Function &F,
                                 const StringSet<> &AllowedHandlers,
                                 PgsStats &Stats) {
@@ -400,7 +573,11 @@ void eliminateProvenUbsanChecks(Function &F,
             StringRef Name = Callee->getName();
             if (!Name.starts_with("__ubsan_handle_"))
                 continue;
-            if (AllowedHandlers.contains(Name)) {
+            bool SiteAllowed = AllowedHandlers.contains(Name);
+            if (SiteAllowed && Name.starts_with("__ubsan_handle_type_mismatch_v1")) {
+                SiteAllowed = isAllowedTypeMismatchSite(CB);
+            }
+            if (SiteAllowed) {
                 Targets.push_back({&BB, CB});
             } else {
                 Stats.UbsanChecksKept++;
@@ -519,18 +696,51 @@ bool validateWrapperInputs(const Function &F, const FuncCert &Cert) {
     if (F.arg_size() != Cert.ParamCount)
         return false;
 
-    // Track which pointer parameters are covered by at least one RegionCheck.
+    // Fail-closed: reject C++ functions containing exception handling instructions.
+    for (const BasicBlock &BB : F) {
+        for (const Instruction &I : BB) {
+            if (isa<InvokeInst>(&I) || isa<LandingPadInst>(&I) ||
+                isa<CatchSwitchInst>(&I) || isa<CatchPadInst>(&I))
+                return false;
+        }
+    }
+
+    // Track which pointer parameters are covered by at least one RegionCheck
+    // and their minimum guaranteed single-struct byte size.
     SmallVector<bool, 8> PtrCovered(F.arg_size(), false);
+    SmallVector<uint64_t, 8> PtrMinBytes(F.arg_size(), 0);
     for (const RegionCheck &RC : Cert.Regions) {
         if (RC.PtrParam >= F.arg_size())
             return false;
         if (!F.getArg(RC.PtrParam)->getType()->isPointerTy())
             return false;
         PtrCovered[RC.PtrParam] = true;
+        if (RC.LenKind == "const" && RC.LenConst >= 1) {
+            PtrMinBytes[RC.PtrParam] = std::max(PtrMinBytes[RC.PtrParam], RC.ElemSize);
+        }
         if (RC.LenKind == "param") {
             if (RC.LenParam >= F.arg_size())
                 return false;
             if (!F.getArg(RC.LenParam)->getType()->isIntegerTy())
+                return false;
+        }
+    }
+
+    // Validate struct-member region checks: base struct pointer MUST be checked first
+    // and field offsets MUST fit within the verified struct size!
+    for (const MemberRegionCheck &MC : Cert.MemberRegions) {
+        if (MC.BaseParam >= F.arg_size() || !PtrCovered[MC.BaseParam])
+            return false;
+        if (MC.PtrFieldOffset + sizeof(void *) > PtrMinBytes[MC.BaseParam])
+            return false;
+        if (MC.LenKind == "param") {
+            if (MC.LenParam >= F.arg_size() ||
+                !F.getArg(MC.LenParam)->getType()->isIntegerTy())
+                return false;
+        } else if (MC.LenKind == "member") {
+            if (MC.LenBaseParam >= F.arg_size() || !PtrCovered[MC.LenBaseParam])
+                return false;
+            if (MC.LenFieldOffset + (MC.LenFieldBits / 8) > PtrMinBytes[MC.LenBaseParam])
                 return false;
         }
     }
@@ -626,6 +836,91 @@ bool emitBoundaryWrapper(Function &WrapperF,
              FuncNameStr,
              ParamStr});
         Stats.BoundaryRegionChecks++;
+    }
+
+    // 1b. Struct-member region checks (safe to load fields because base structs were just checked;
+    // use Align(1) so packed structs never cause unaligned load UB!)
+    Type *I8Ty = Type::getInt8Ty(Ctx);
+    SmallVector<Value *, 8> MemberPtrs;
+    SmallVector<Value *, 8> MemberCounts;
+    MemberPtrs.reserve(Cert.MemberRegions.size());
+    MemberCounts.reserve(Cert.MemberRegions.size());
+    for (const MemberRegionCheck &MC : Cert.MemberRegions) {
+        Value *BasePtr = WrapperF.getArg(MC.BaseParam);
+        Value *PtrSlot = Builder.CreateConstInBoundsGEP1_64(I8Ty, BasePtr, MC.PtrFieldOffset);
+        Value *LoadedPtr = Builder.CreateAlignedLoad(PtrTy, PtrSlot, Align(1), "pgs.mptr");
+
+        Value *CountVal = nullptr;
+        if (MC.LenKind == "const") {
+            CountVal = ConstantInt::get(SizeT, MC.LenConst);
+        } else if (MC.LenKind == "param") {
+            Value *Arg = WrapperF.getArg(MC.LenParam);
+            CountVal = (Arg->getType() == SizeT) ? Arg : Builder.CreateZExtOrTrunc(Arg, SizeT);
+        } else {
+            Value *LenBase = WrapperF.getArg(MC.LenBaseParam);
+            Value *LenSlot = Builder.CreateConstInBoundsGEP1_64(I8Ty, LenBase, MC.LenFieldOffset);
+            IntegerType *FieldTy = IntegerType::get(Ctx, MC.LenFieldBits);
+            Value *RawLen = Builder.CreateAlignedLoad(FieldTy, LenSlot, Align(1), "pgs.mlen");
+            if (MC.LenFieldSigned) {
+                Value *NonNeg = Builder.CreateICmpSGE(RawLen, ConstantInt::get(FieldTy, 0));
+                BasicBlock *FailBB = BasicBlock::Create(Ctx, "pgs.mlen.neg", &WrapperF);
+                BasicBlock *OkBB = BasicBlock::Create(Ctx, "pgs.mlen.ok", &WrapperF);
+                Builder.CreateCondBr(NonNeg, OkBB, FailBB);
+                Builder.SetInsertPoint(FailBB);
+                Value *ExprStr = Builder.CreateGlobalString(MC.FieldName + " negative length", ".pgs.expr");
+                Builder.CreateCall(ReportPrecondFn, {FuncNameStr, ExprStr});
+                Builder.CreateUnreachable();
+                Builder.SetInsertPoint(OkBB);
+            }
+            CountVal = (FieldTy == SizeT) ? RawLen : Builder.CreateZExt(RawLen, SizeT);
+        }
+
+        MemberPtrs.push_back(LoadedPtr);
+        MemberCounts.push_back(CountVal);
+
+        Value *FieldStr = Builder.CreateGlobalString(MC.FieldName, ".pgs.mparam");
+        Builder.CreateCall(
+            CheckRegionFn,
+            {LoadedPtr,
+             CountVal,
+             ConstantInt::get(SizeT, MC.ElemSize),
+             ConstantInt::get(SizeT, MC.Align),
+             ConstantInt::get(I32Ty, MC.IsWrite ? 1 : 0),
+             ConstantInt::get(I32Ty, MC.AllowNullWhenEmpty ? 1 : 0),
+             FuncNameStr,
+             FieldStr});
+        Stats.BoundaryRegionChecks++;
+    }
+
+    // 1c. Pairwise disjointness involving member regions (against all top-level regions
+    // including base struct itself, and against all other member regions when writable!)
+    for (size_t mi = 0; mi < Cert.MemberRegions.size(); ++mi) {
+        const MemberRegionCheck &MA = Cert.MemberRegions[mi];
+        Value *NA = Builder.CreateGlobalString(MA.FieldName, ".pgs.mp1");
+        for (size_t ri = 0; ri < Cert.Regions.size(); ++ri) {
+            const RegionCheck &RB = Cert.Regions[ri];
+            if (!MA.IsWrite && !RB.IsWrite)
+                continue;
+            Value *NB = Builder.CreateGlobalString(RB.ParamName, ".pgs.mp2");
+            Builder.CreateCall(
+                CheckDisjointFn,
+                {MemberPtrs[mi], MemberCounts[mi], ConstantInt::get(SizeT, MA.ElemSize),
+                 WrapperF.getArg(RB.PtrParam), RegionCounts[ri], ConstantInt::get(SizeT, RB.ElemSize),
+                 FuncNameStr, NA, NB});
+            Stats.BoundaryDisjointChecks++;
+        }
+        for (size_t mj = mi + 1; mj < Cert.MemberRegions.size(); ++mj) {
+            const MemberRegionCheck &MB = Cert.MemberRegions[mj];
+            if (!MA.IsWrite && !MB.IsWrite)
+                continue;
+            Value *NB = Builder.CreateGlobalString(MB.FieldName, ".pgs.mp2");
+            Builder.CreateCall(
+                CheckDisjointFn,
+                {MemberPtrs[mi], MemberCounts[mi], ConstantInt::get(SizeT, MA.ElemSize),
+                 MemberPtrs[mj], MemberCounts[mj], ConstantInt::get(SizeT, MB.ElemSize),
+                 FuncNameStr, NA, NB});
+            Stats.BoundaryDisjointChecks++;
+        }
     }
 
     // 2. Pairwise disjointness checks
@@ -745,9 +1040,15 @@ public:
             return PreservedAnalyses::all();
         }
 
+        std::string KeyFile = PgsKeyFile;
+        if (KeyFile.empty()) {
+            if (const char *Env = std::getenv("PGS_KEY_FILE"))
+                KeyFile = Env;
+        }
+
         FileCert FCert;
         std::string ErrMsg;
-        if (!loadFileCert(CertFile, RealSrc, FCert, ErrMsg)) {
+        if (!loadFileCert(CertFile, RealSrc, KeyFile, FCert, ErrMsg)) {
             if (PgsStrict)
                 report_fatal_error(Twine("PGS: ") + ErrMsg);
             errs() << "PGS warning (fail-closed, keeping full ASan+UBSan): "

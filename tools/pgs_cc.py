@@ -8,8 +8,10 @@ and macro/header drift between pgs-verify and compilation.
 """
 
 import hashlib
+import hmac
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,8 +19,18 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LLVM_CLANG = os.environ.get("PGS_CLANG", "/opt/homebrew/opt/llvm@22/bin/clang")
-PASS_PLUGIN = os.environ.get("PGS_PASS_PLUGIN", str(REPO_ROOT / "build" / "libPgsPass.dylib"))
+IS_DARWIN = sys.platform == "darwin"
+DEFAULT_LLVM_BIN = "/opt/homebrew/opt/llvm@22/bin" if IS_DARWIN and Path("/opt/homebrew/opt/llvm@22/bin/clang").exists() else ""
+LLVM_CLANG = os.environ.get(
+    "PGS_CLANG",
+    f"{DEFAULT_LLVM_BIN}/clang" if DEFAULT_LLVM_BIN else (shutil.which("clang") or "clang"),
+)
+LLVM_CLANGXX = os.environ.get(
+    "PGS_CLANGXX",
+    f"{DEFAULT_LLVM_BIN}/clang++" if DEFAULT_LLVM_BIN else (shutil.which("clang++") or "clang++"),
+)
+PLUGIN_EXT = "dylib" if IS_DARWIN else "so"
+PASS_PLUGIN = os.environ.get("PGS_PASS_PLUGIN", str(REPO_ROOT / "build" / f"libPgsPass.{PLUGIN_EXT}"))
 RT_LIB = os.environ.get("PGS_RT_LIB", str(REPO_ROOT / "build" / "libpgs_rt.a"))
 PAL_ROOT = os.environ.get("PAL_ROOT", os.path.expanduser("~/.local/share/toolchains/pal"))
 
@@ -83,7 +95,9 @@ def preprocess_snapshot(
 
 def main() -> int:
     raw_args = sys.argv[1:]
+    is_cxx = Path(sys.argv[0]).name in ("pgs-cxx", "pgs-c++")
     pgs_cert: Optional[str] = os.environ.get("PGS_CERT")
+    pgs_key_file: Optional[str] = os.environ.get("PGS_KEY_FILE")
     pgs_stats: Optional[str] = os.environ.get("PGS_STATS")
     pgs_strict = False
     pgs_auto_verify = False
@@ -91,12 +105,12 @@ def main() -> int:
 
     clang_args: List[str] = []
     c_sources: List[str] = []
+    cxx_sources: List[str] = []
     pp_flags: List[str] = []
     sanitize_values: List[str] = []
     has_isysroot = False
     compile_only = False
     emit_asm_or_ir = False
-    out_file: Optional[str] = None
 
     i = 0
     while i < len(raw_args):
@@ -105,6 +119,11 @@ def main() -> int:
             pgs_cert = a.split("=", 1)[1]
         elif a == "--pgs-cert" and i + 1 < len(raw_args):
             pgs_cert = raw_args[i + 1]
+            i += 1
+        elif a.startswith("--pgs-key-file="):
+            pgs_key_file = a.split("=", 1)[1]
+        elif a == "--pgs-key-file" and i + 1 < len(raw_args):
+            pgs_key_file = raw_args[i + 1]
             i += 1
         elif a.startswith("--pgs-stats="):
             pgs_stats = a.split("=", 1)[1]
@@ -123,16 +142,20 @@ def main() -> int:
                 compile_only = True
             if a in ("-S", "-E", "-fsyntax-only"):
                 emit_asm_or_ir = True
-            if a == "-o" and i + 1 < len(raw_args):
-                out_file = raw_args[i + 1]
             if a.startswith("-I") or a.startswith("-D") or a.startswith("-U") or a.startswith("-std="):
                 pp_flags.append(a)
             elif a in ("-I", "-D", "-U", "-include") and i + 1 < len(raw_args):
                 pp_flags += [a, raw_args[i + 1]]
-            if not a.startswith("-") and a.endswith(".c") and Path(a).exists():
-                c_sources.append(a)
+            if not a.startswith("-") and Path(a).exists():
+                if a.endswith(".c"):
+                    c_sources.append(a)
+                elif a.endswith((".cpp", ".cc", ".cxx", ".C")):
+                    is_cxx = True
+                    cxx_sources.append(a)
             clang_args.append(a)
         i += 1
+
+    compiler_bin = LLVM_CLANGXX if is_cxx else LLVM_CLANG
 
     # Strict validation: plugin & runtime MUST exist if --pgs-strict is requested.
     plugin_ok = Path(PASS_PLUGIN).exists()
@@ -173,11 +196,31 @@ def main() -> int:
                 *pp_flags,
                 *c_sources,
             ]
+            if pgs_key_file:
+                vcmd += ["--key-file", pgs_key_file]
             if pgs_verbose:
                 vcmd.append("-v")
             vres = subprocess.run(vcmd)
             if vres.returncode != 0:
                 return vres.returncode
+
+        # In strict mode with a key file, verify HMAC BEFORE consulting untrusted JSON!
+        if pgs_strict and pgs_key_file and pgs_cert:
+            cert_p = Path(pgs_cert)
+            sig_p = Path(pgs_cert + ".sig")
+            key_p = Path(pgs_key_file)
+            if not cert_p.exists() or not sig_p.exists() or not key_p.exists():
+                print("PGS strict error: missing cert, .sig, or key file", file=sys.stderr)
+                return 1
+            kbytes = key_p.read_bytes().strip()
+            expected = sig_p.read_text(encoding="utf-8").strip()
+            actual = hmac.new(kbytes, cert_p.read_bytes(), hashlib.sha256).hexdigest()
+            if not kbytes or not hmac.compare_digest(expected, actual):
+                print(
+                    f"PGS strict error: HMAC-SHA256 signature mismatch for certificate: {pgs_cert}",
+                    file=sys.stderr,
+                )
+                return 1
 
         cert_files = load_cert_files(pgs_cert)
         base_san_flags = (
@@ -213,6 +256,8 @@ def main() -> int:
                 "-mllvm",
                 f"-pgs-tu-sha256={tu_sha}",
             ]
+            if pgs_key_file:
+                cmd += ["-mllvm", f"-pgs-key-file={pgs_key_file}"]
             if pgs_stats:
                 cmd += ["-mllvm", f"-pgs-stats={pgs_stats}"]
             if pgs_strict:
@@ -234,7 +279,7 @@ def main() -> int:
                 if a == "-o":
                     skip_next = True
                     continue
-                if a in c_sources:
+                if a in c_sources or a in cxx_sources:
                     continue
                 if a.endswith(".o") or a.endswith(".a") or a.startswith("-l") or a.startswith("-Wl,"):
                     continue
@@ -267,6 +312,8 @@ def main() -> int:
                         "-mllvm",
                         f"-pgs-tu-sha256={tu_sha}",
                     ]
+                    if pgs_key_file:
+                        ccmd += ["-mllvm", f"-pgs-key-file={pgs_key_file}"]
                     if pgs_stats and is_in_cert:
                         ccmd += ["-mllvm", f"-pgs-stats={pgs_stats}"]
                     if pgs_strict and is_in_cert:
@@ -286,9 +333,9 @@ def main() -> int:
                     return cres.returncode
                 obj_map[src] = str(obj_out)
 
-            # Link step
+            # Link step (use clang++ when linking C++ objects!)
             link_args = [obj_map.get(a, a) for a in clang_args]
-            lcmd = [LLVM_CLANG]
+            lcmd = [compiler_bin]
             if sdk:
                 lcmd += ["-isysroot", sdk]
             lcmd += base_san_flags + link_args
@@ -299,12 +346,14 @@ def main() -> int:
             return subprocess.run(lcmd).returncode
 
         # Fallback / plain pass-through
-        cmd = [LLVM_CLANG]
+        cmd = [compiler_bin]
         if sdk:
             cmd += ["-isysroot", sdk]
         cmd += base_san_flags + [f"-I{PAL_ROOT}/examples"]
         if plugin_ok and pgs_cert:
             cmd += [f"-fpass-plugin={PASS_PLUGIN}", "-mllvm", f"-pgs-cert={pgs_cert}"]
+            if pgs_key_file:
+                cmd += ["-mllvm", f"-pgs-key-file={pgs_key_file}"]
             if pgs_stats:
                 cmd += ["-mllvm", f"-pgs-stats={pgs_stats}"]
             if pgs_strict:

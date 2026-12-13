@@ -261,6 +261,170 @@ def main() -> int:
         assert res.returncode != 0
         print("[PASS] --pgs-strict rejects -fsanitize= without address")
 
+        # 4i. Pillar 2: HMAC-SHA256 certificate signing & tamper detection
+        key_file = td_path / "pgs.key"
+        key_file.write_text("super-secret-pgs-test-key-2026\n", encoding="utf-8")
+        signed_cert = td_path / "signed.cert.json"
+        res = run([PGS_VERIFY, f"--key-file={key_file}", KERNELS_C, "-o", str(signed_cert)])
+        assert res.returncode == 0 and Path(str(signed_cert) + ".sig").exists()
+        signed_bin = str(td_path / "signed_bin")
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={signed_cert}",
+            f"--pgs-key-file={key_file}",
+            "--pgs-strict",
+            "-O2",
+            KERNELS_C,
+            DRIVER_C,
+            "-o",
+            signed_bin,
+        ])
+        assert res.returncode == 0, f"HMAC-signed build failed:\n{res.stderr}"
+        assert run([signed_bin, "valid_all"]).returncode == 0
+        # Tamper 1 byte in signed_cert -> MUST be rejected by HMAC check!
+        orig_cert_txt = signed_cert.read_text(encoding="utf-8")
+        signed_cert.write_text(orig_cert_txt.replace('"pgs-verify"', '"pgs-forged"'), encoding="utf-8")
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={signed_cert}",
+            f"--pgs-key-file={key_file}",
+            "--pgs-strict",
+            "-O2",
+            KERNELS_C,
+            DRIVER_C,
+            "-o",
+            str(td_path / "tampered_sig_bin"),
+        ])
+        assert res.returncode != 0 and "HMAC-SHA256 signature mismatch" in res.stderr
+        print("[PASS] HMAC-SHA256 certificate signing & tamper detection")
+
+        # 4j. Pillar 1: Struct pointer & struct-member array length contract (s->buf._length >= s->len)
+        struct_c = td_path / "struct_slice.c"
+        struct_c.write_text(
+            '#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include "pal.h"\n'
+            'typedef struct ByteSlice {\n'
+            '    _array uint8_t *buf;\n'
+            '    size_t len;\n'
+            '} ByteSlice;\n'
+            'void xor_slice(ByteSlice *s, uint8_t key)\n'
+            '    _requires(s->buf._length >= s->len)\n'
+            '{\n'
+            '    size_t i = 0;\n'
+            '    while (i < s->len)\n'
+            '        _invariant(_live(i) && i <= s->len && s->buf._length >= s->len)\n'
+            '        _decreases(s->len - i)\n'
+            '    {\n'
+            '        s->buf[i] = s->buf[i] ^ key;\n'
+            '        i = i + 1;\n'
+            '    }\n'
+            '}\n'
+            'int main(int argc, char **argv) {\n'
+            '    if (argc < 2) return 2;\n'
+            '    if (strcmp(argv[1], "ok") == 0) {\n'
+            '        uint8_t *b = (uint8_t *)calloc(16, 1);\n'
+            '        ByteSlice s = { b, 16 };\n'
+            '        xor_slice(&s, 0xAA);\n'
+            '        int ok = (b[0] == 0xAA && b[15] == 0xAA);\n'
+            '        free(b);\n'
+            '        return ok ? 0 : 1;\n'
+            '    }\n'
+            '    if (strcmp(argv[1], "null_struct") == 0) {\n'
+            '        xor_slice(NULL, 0xAA);\n'
+            '        return 0;\n'
+            '    }\n'
+            '    if (strcmp(argv[1], "oob_member") == 0) {\n'
+            '        uint8_t *b = (uint8_t *)calloc(8, 1);\n'
+            '        ByteSlice s = { b, 16 };\n'
+            '        xor_slice(&s, 0xAA);\n'
+            '        free(b);\n'
+            '        return 0;\n'
+            '    }\n'
+            '    if (strcmp(argv[1], "uaf_member") == 0) {\n'
+            '        uint8_t *b = (uint8_t *)calloc(16, 1);\n'
+            '        free(b);\n'
+            '        ByteSlice s = { b, 16 };\n'
+            '        xor_slice(&s, 0xAA);\n'
+            '        return 0;\n'
+            '    }\n'
+            '    if (strcmp(argv[1], "overlap_self") == 0) {\n'
+            '        ByteSlice s;\n'
+            '        s.buf = (uint8_t *)&s;\n'
+            '        s.len = sizeof(s);\n'
+            '        xor_slice(&s, 0xAA);\n'
+            '        return 0;\n'
+            '    }\n'
+            '    return 2;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        struct_cert = td_path / "struct.cert.json"
+        res = run([PGS_VERIFY, str(struct_c), "-o", str(struct_cert)])
+        assert res.returncode == 0, f"struct pgs-verify failed:\n{res.stderr}"
+        sc_data = json.loads(struct_cert.read_text())
+        xs_entry = sc_data["files"][str(struct_c.resolve())]["functions"]["xor_slice"]
+        assert xs_entry["status"] == "verified", f"xor_slice not verified: {xs_entry}"
+        assert len(xs_entry["member_regions"]) == 1, f"missing member_regions: {xs_entry}"
+        struct_bin = str(td_path / "struct_bin")
+        res = run([PGS_CC, f"--pgs-cert={struct_cert}", "--pgs-strict", "-O3", str(struct_c), "-o", struct_bin])
+        assert res.returncode == 0, f"struct build failed:\n{res.stderr}"
+        assert run([struct_bin, "ok"]).returncode == 0
+        r_null = run([struct_bin, "null_struct"])
+        assert r_null.returncode != 0 and "null-pointer" in r_null.stderr
+        r_oob = run([struct_bin, "oob_member"])
+        assert r_oob.returncode != 0 and "region-poisoned" in r_oob.stderr
+        r_uaf = run([struct_bin, "uaf_member"])
+        assert r_uaf.returncode != 0 and "region-poisoned" in r_uaf.stderr
+        r_ovl = run([struct_bin, "overlap_self"])
+        assert r_ovl.returncode != 0 and "overlapping-buffers" in r_ovl.stderr
+        print("[PASS] struct pointer & member-length contract (ok, null, member OOB, member UAF, self-overlap)")
+
+        # 4k. Pillar 2: C++ integration via bin/pgs-cxx
+        pgs_cxx = str(REPO / "bin" / "pgs-cxx")
+        cpp_main = td_path / "caller.cpp"
+        cpp_main.write_text(
+            '#include <cstdint>\n#include <cstring>\n#include <vector>\n'
+            'extern "C" void add_one_u16(int32_t *dst, const uint16_t *src, size_t len);\n'
+            'int main(int argc, char **argv) {\n'
+            '    std::vector<uint16_t> src(16, 41);\n'
+            '    std::vector<int32_t> dst(16, 0);\n'
+            '    if (argc > 1 && std::strcmp(argv[1], "oob") == 0) {\n'
+            '        add_one_u16(dst.data(), src.data(), 17);\n'
+            '        return 0;\n'
+            '    }\n'
+            '    add_one_u16(dst.data(), src.data(), 16);\n'
+            '    return dst[15] == 42 ? 0 : 1;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        cpp_bin = str(td_path / "cpp_bin")
+        res = run([pgs_cxx, f"--pgs-cert={CERT}", "-O3", KERNELS_C, str(cpp_main), "-o", cpp_bin])
+        assert res.returncode == 0, f"pgs-cxx build failed:\n{res.stderr}"
+        assert run([cpp_bin]).returncode == 0
+        r_cpp_oob = run([cpp_bin, "oob"])
+        assert r_cpp_oob.returncode != 0 and "region-poisoned" in r_cpp_oob.stderr
+        print("[PASS] C++ integration via bin/pgs-cxx (valid & boundary OOB caught)")
+
+        # 4l. Pillar 3: libFuzzer integration crash reproduction
+        fuzz_bin = str(td_path / "fuzz_bug")
+        res = run([
+            PGS_CC,
+            f"--pgs-cert={CERT}",
+            "-O3",
+            "-DPGS_FUZZ_INJECT_OOB",
+            "-fsanitize=address,undefined,fuzzer",
+            "-fno-sanitize-recover=all",
+            KERNELS_C,
+            str(REPO / "benchmarks" / "fuzz_target.c"),
+            "-o",
+            fuzz_bin,
+        ])
+        assert res.returncode == 0, f"fuzz build failed:\n{res.stderr}"
+        fuzz_in = td_path / "trigger"
+        fuzz_in.write_bytes(b"PGS!12345678")
+        r_fuzz = run([fuzz_bin, str(fuzz_in)])
+        assert r_fuzz.returncode != 0 and "region-poisoned" in (r_fuzz.stderr + r_fuzz.stdout)
+        print("[PASS] libFuzzer + PGS crash detection equivalence verified")
+
         # 5. Missing certificate -> fallback keeps full ASan+UBSan
         missing_bin = str(td_path / "missing_out")
         res = run([
