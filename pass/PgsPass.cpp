@@ -1351,7 +1351,7 @@ llvmGetPassPluginInfo() {
     return {
         LLVM_PLUGIN_API_VERSION,
         "ProofGuidedSanitizer",
-        "0.2.0",
+        "0.5.0",
         [](PassBuilder &PB) {
             PB.registerPipelineStartEPCallback(
                 [](ModulePassManager &MPM, OptimizationLevel Level) {

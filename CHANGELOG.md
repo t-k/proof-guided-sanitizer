@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-17
+
+### Changed
+- **Audit stats JSON schema & fail-closed completeness (`--pgs-stats`)**:
+  - `pgs-cc` / `pgs-cxx` now always include `expected_tus`, `reported_tus`, and `complete` in `--pgs-stats` JSON output, and always atomically overwrite the destination file across all compilation/link/error paths so stale results from previous runs can never be mistaken for the current run.
+  - Missing, unreadable, or malformed per-TU stats (including missing required counters, non-integer/boolean/float/negative values, or compile/link/argument failures) now emit a diagnostic to `stderr`, record `complete: false`, and exit non-zero under `--pgs-strict`.
+  - `--pgs-cert`, `--pgs-key-file`, and `--pgs-stats` now reject empty values (`--pgs-stats=`) and missing path operands before another flag (e.g., `--pgs-stats -c`).
+  - Benchmark targets in `Makefile` (`bench-fuzz` / `bench-fuzz-tf`) now default to `FUZZ_RUNS=4000000` and `FUZZ_SEED=1`, and measure wall-clock throughput via `benchmarks/run_fuzz_bench.py`.
+
+### Added
+- **Real PAL + F* end-to-end proof CI path**:
+  - Added `tests/test_real_proof_ci.py` (`make test-real-proof`), which runs real `pgs-verify` (PAL + F* + HMAC signing) on a representative kernel (`add_one_u16`), compiles with `pgs-cc --pgs-strict --pgs-stats`, verifies audit report completeness (`1/1`), and executes valid + boundary OOB (`region-poisoned`) + overlap (`overlapping-buffers`) checks.
+  - Added `.github/workflows/real-proof.yml` (triggered on `v*` tags, weekly schedule, and `workflow_dispatch`) to run `make test-real-proof` on a clean Linux runner with cached PAL + F* toolchains.
+- **Reproducible benchmark metadata (`benchmarks/run_fuzz_bench.py`)**:
+  - Records resolved compiler path & version, high-resolution wall-clock elapsed time and throughput, required execution-count validation, and PGS audit stats (`verified_functions`, `asan_elided_functions`, `complete`) for each benchmark run.
+- **PICT 2-way combinatorial matrix (`models/pgs_stats_agg.pict`, `models/pgs_stats_agg.seed.tsv`)** covering TU counts, report states, stale prior outputs, and warn/strict modes (11 rows verified in `make pict` and `tests/test_ci_portable.py`).
+
+### Fixed
+- **Multi-file `-c` / `-S` (`-emit-llvm`) stats aggregation**: `pgs-cc -c a.c b.c` now compiles each C translation unit with its own immutable `.i` snapshot and per-TU stats file (preserving `.bc` / `.ll` extensions under `-emit-llvm`) instead of overwriting a single fallback stats file.
+- **Object-only strict links**: Linking precompiled `.o` files with `--pgs-cert --pgs-strict --pgs-stats` now succeeds with `expected_tus: 0, reported_tus: 0, complete: true` while still running the plugin on `.i` and stdin (`-`) inputs.
+- **`LLVM_CLANG` propagation in `Makefile` benchmarks**: `bench-pgs`, `bench-fuzz`, `bench-fuzz-tf`, and `test-fuzz-tf` now explicitly pass `PGS_CLANG=$(LLVM_CLANG)` to `pgs-cc`.
+- **Accurate boundary-check complexity documentation**: Updated `README.md` and code comments to describe PGS boundary guards as single-entry bulk checks (constant check count per fixed contract, with bulk `__asan_region_is_poisoned` shadow scanning linear in `bytes / 8`) rather than `O(1)`, and aligned headline speedup figures (`9.4x–52.7x`) with the reproduced benchmark table.
+
 ## [0.4.0] - 2026-12-14
 
 ### Added
