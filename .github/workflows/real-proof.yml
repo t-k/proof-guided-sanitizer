@@ -1,0 +1,74 @@
+name: Real Proof (PAL + F*)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-proof-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PAL_COMMIT: 067e98f7e75be8b36d87c8f6da446d3264ea7ec8
+  PAL_ROOT: /tmp/pal-toolchain
+
+jobs:
+  real-proof-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install LLVM 22 and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lsb-release wget software-properties-common gnupg ca-certificates curl
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 22
+          rm -f /tmp/llvm.sh
+          sudo apt-get update
+          sudo apt-get install -y clang-22 llvm-22-dev libclang-cpp22-dev libclang-22-dev clang-tools-22 g++
+          sudo ln -sf /usr/bin/llvm-config-22 /usr/local/bin/llvm-config
+
+      - name: Restore cached PAL + F* toolchain
+        id: cache-pal
+        uses: actions/cache@v4.3.0
+        with:
+          path: |
+            /tmp/pal-toolchain
+            /tmp/fstar-toolchain
+          key: pal-fstar-ubuntu24-llvm22-${{ env.PAL_COMMIT }}
+
+      - name: Checkout and build PAL + install F*
+        if: steps.cache-pal.outputs.cache-hit != 'true'
+        run: |
+          git clone --filter=blob:none https://github.com/FStarLang/pal.git "${PAL_ROOT}"
+          git -C "${PAL_ROOT}" checkout "${PAL_COMMIT}"
+          mkdir -p /tmp/fstar-toolchain
+          "${PAL_ROOT}/opt/install-fstar.sh" --dest /tmp/fstar-toolchain --no-link
+          export PATH="/tmp/fstar-toolchain/bin:${PATH}"
+          make -C "${PAL_ROOT}" -j"$(nproc)" all
+
+      - name: Expose PAL and F* on PATH
+        run: |
+          echo "${PAL_ROOT}/target/debug" >> "$GITHUB_PATH"
+          echo "/tmp/fstar-toolchain/bin" >> "$GITHUB_PATH"
+          if [ -x /tmp/fstar-toolchain/bin/fstar.exe ]; then
+            sudo ln -sf /tmp/fstar-toolchain/bin/fstar.exe /usr/local/bin/fstar.exe
+          fi
+
+      - name: Run real PAL + F* end-to-end proof smoke test
+        run: |
+          which pal fstar.exe clang-22
+          fstar.exe --version
+          make LLVM_CLANG=clang-22 LLVM_CLANGXX=clang++-22 LLVM_CONFIG=llvm-config-22 PAL_ROOT="${PAL_ROOT}" test-real-proof

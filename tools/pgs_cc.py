@@ -224,43 +224,126 @@ def build_pass_env(
     return env
 
 
-def aggregate_stats(per_tu_paths: List[Path], out_path: str) -> None:
-    """Aggregate per-TU JSON stats written by libPgsPass into a single summary JSON."""
-    entries = []
-    totals: Dict[str, int] = {
-        "verified_functions": 0,
-        "unverified_functions": 0,
-        "asan_elided_functions": 0,
-        "ubsan_checks_removed": 0,
-        "ubsan_checks_kept": 0,
-        "boundary_region_checks": 0,
-        "boundary_disjoint_checks": 0,
-        "boundary_scalar_checks": 0,
-        "internal_direct_calls": 0,
-    }
+STATS_COUNTER_KEYS: Tuple[str, ...] = (
+    "verified_functions",
+    "unverified_functions",
+    "asan_elided_functions",
+    "ubsan_checks_removed",
+    "ubsan_checks_kept",
+    "boundary_region_checks",
+    "boundary_disjoint_checks",
+    "boundary_scalar_checks",
+    "internal_direct_calls",
+)
+
+
+def aggregate_stats(
+    per_tu_paths: List[Path],
+    out_path: str,
+    strict: bool = False,
+    expected_tus_override: Optional[int] = None,
+    extra_reasons: Optional[List[str]] = None,
+) -> bool:
+    """
+    Aggregate per-TU JSON stats written by libPgsPass into a single summary JSON.
+
+    Always overwrites out_path (even when all per-TU files are missing/unreadable
+    or compilation failed) so stale reports from previous runs can never be
+    mistaken for the current run. Validates all required fields and non-negative
+    integer types, records expected_tus/reported_tus/complete, emits a stderr
+    diagnostic whenever complete is False, and returns True iff complete.
+    """
+    expected_tus = expected_tus_override if expected_tus_override is not None else len(per_tu_paths)
+    entries: List[dict] = []
+    missing_reasons: List[str] = list(extra_reasons) if extra_reasons else []
+    totals: Dict[str, int] = {k: 0 for k in STATS_COUNTER_KEYS}
     for p in per_tu_paths:
         if not p.exists():
+            missing_reasons.append(f"{p.name}: missing")
             continue
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as e:
+            missing_reasons.append(f"{p.name}: unreadable JSON ({e.__class__.__name__})")
+            continue
+        if not isinstance(d, dict):
+            missing_reasons.append(f"{p.name}: expected JSON object")
+            continue
+        src_val = d.get("source_file")
+        if not isinstance(src_val, str) or not src_val:
+            missing_reasons.append(f"{p.name}: missing or invalid 'source_file'")
+            continue
+        parsed_counts: Dict[str, int] = {}
+        bad_field = None
+        for k in STATS_COUNTER_KEYS:
+            if k not in d:
+                bad_field = f"{k} (missing)"
+                break
+            raw_v = d[k]
+            if type(raw_v) is not int or raw_v < 0:
+                bad_field = f"{k} (expected non-negative int)"
+                break
+            parsed_counts[k] = raw_v
+        if bad_field is not None:
+            missing_reasons.append(f"{p.name}: invalid field {bad_field}")
             continue
         entries.append(d)
-        for k in totals:
-            totals[k] += int(d.get(k, 0))
+        for k in STATS_COUNTER_KEYS:
+            totals[k] += parsed_counts[k]
 
-    if not entries:
-        return
-    if len(entries) == 1:
+    reported_tus = len(entries)
+    complete = (reported_tus == expected_tus) and (not missing_reasons)
+
+    if len(entries) == 1 and complete:
         merged = dict(entries[0])
         merged["files"] = entries
     else:
         merged = dict(totals)
         merged["files"] = entries
 
+    merged["expected_tus"] = expected_tus
+    merged["reported_tus"] = reported_tus
+    merged["complete"] = complete
+
     dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    payload = json.dumps(merged, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".pgs_stats_", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp_name, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+    if not complete:
+        level = "PGS strict error" if strict else "PGS warning"
+        detail = "; ".join(missing_reasons) if missing_reasons else "missing per-TU stats"
+        print(
+            f"{level}: incomplete stats report for {out_path} "
+            f"(reported {reported_tus}/{expected_tus} TUs; {detail})",
+            file=sys.stderr,
+        )
+    return complete
+
+
+def _parse_pgs_path_arg(flag: str, raw_args: List[str], idx: int) -> Tuple[Optional[str], int, Optional[str]]:
+    a = raw_args[idx]
+    if a.startswith(flag + "="):
+        val = a.split("=", 1)[1]
+        if not val:
+            return None, idx, f"pgs-cc error: {flag}= requires a non-empty path argument"
+        return val, idx, None
+    if idx + 1 >= len(raw_args):
+        return None, idx, f"pgs-cc error: {flag} requires a path argument"
+    val = raw_args[idx + 1]
+    if not val or val.startswith("-"):
+        return None, idx, f"pgs-cc error: {flag} requires a path argument (got '{val}')"
+    return val, idx + 1, None
 
 
 def main() -> int:
@@ -276,6 +359,7 @@ def main() -> int:
     clang_args: List[str] = []
     c_sources: List[str] = []
     cxx_sources: List[str] = []
+    other_sources: List[str] = []
     sanitize_values: List[str] = []
     has_isysroot = False
     preprocess_only = False
@@ -284,20 +368,30 @@ def main() -> int:
     out_file: Optional[str] = None
 
     i = 0
+    arg_error: Optional[str] = None
     while i < len(raw_args):
         a = raw_args[i]
-        if a.startswith("--pgs-cert="):
-            pgs_cert = a.split("=", 1)[1]
-        elif a == "--pgs-cert" and i + 1 < len(raw_args):
-            pgs_cert = raw_args[i + 1]
-            i += 1
-        elif a.startswith("--pgs-key-file="):
-            pgs_key_file = a.split("=", 1)[1]
-        elif a == "--pgs-key-file" and i + 1 < len(raw_args):
-            pgs_key_file = raw_args[i + 1]
-            i += 1
-        elif a.startswith("--pgs-stats="):
-            pgs_stats = a.split("=", 1)[1]
+        if a == "--pgs-cert" or a.startswith("--pgs-cert="):
+            val, i, err = _parse_pgs_path_arg("--pgs-cert", raw_args, i)
+            if err:
+                if arg_error is None:
+                    arg_error = err
+            else:
+                pgs_cert = val
+        elif a == "--pgs-key-file" or a.startswith("--pgs-key-file="):
+            val, i, err = _parse_pgs_path_arg("--pgs-key-file", raw_args, i)
+            if err:
+                if arg_error is None:
+                    arg_error = err
+            else:
+                pgs_key_file = val
+        elif a == "--pgs-stats" or a.startswith("--pgs-stats="):
+            val, i, err = _parse_pgs_path_arg("--pgs-stats", raw_args, i)
+            if err:
+                if arg_error is None:
+                    arg_error = err
+            else:
+                pgs_stats = val
         elif a == "--pgs-strict":
             pgs_strict = True
         elif a == "--pgs-auto-verify":
@@ -322,14 +416,30 @@ def main() -> int:
                 clang_args.extend([a, raw_args[i + 1]])
                 i += 2
                 continue
-            if not a.startswith("-") and Path(a).exists():
+            if a == "-":
+                other_sources.append(a)
+            elif not a.startswith("-") and Path(a).exists():
                 if a.endswith(".c"):
                     c_sources.append(a)
                 elif a.endswith((".cpp", ".cc", ".cxx", ".C")):
                     is_cxx = True
                     cxx_sources.append(a)
+                elif a.endswith((".i", ".ii", ".m", ".mm", ".s", ".S")):
+                    other_sources.append(a)
             clang_args.append(a)
         i += 1
+
+    if arg_error is not None:
+        if pgs_stats:
+            aggregate_stats(
+                [],
+                pgs_stats,
+                strict=False,
+                expected_tus_override=max(len(c_sources), 1 if (cxx_sources or other_sources) else 0),
+                extra_reasons=[arg_error],
+            )
+        print(arg_error, file=sys.stderr)
+        return 1
 
     compiler_bin = LLVM_CLANGXX if is_cxx else LLVM_CLANG
     sdk = None if has_isysroot else get_macos_sdk()
@@ -342,6 +452,86 @@ def main() -> int:
     ) or (clang_args == ["-v"])
     if probe_only:
         return subprocess.run([compiler_bin, *clang_args]).returncode
+
+    stats_finalized = False
+
+    def _finalize_stats(
+        per_tu: List[Path],
+        strict_flag: bool = False,
+        expected_override: Optional[int] = None,
+        reasons: Optional[List[str]] = None,
+    ) -> bool:
+        nonlocal stats_finalized
+        if not pgs_stats:
+            return True
+        stats_finalized = True
+        return aggregate_stats(
+            per_tu,
+            pgs_stats,
+            strict=strict_flag,
+            expected_tus_override=expected_override,
+            extra_reasons=reasons,
+        )
+
+    rc_out = 1
+    try:
+        rc_out = _run_compile(
+            compiler_bin=compiler_bin,
+            sdk=sdk,
+            is_cxx=is_cxx,
+            pgs_cert=pgs_cert,
+            pgs_key_file=pgs_key_file,
+            pgs_stats=pgs_stats,
+            pgs_strict=pgs_strict,
+            pgs_auto_verify=pgs_auto_verify,
+            pgs_verbose=pgs_verbose,
+            clang_args=clang_args,
+            c_sources=c_sources,
+            cxx_sources=cxx_sources,
+            other_sources=other_sources,
+            sanitize_values=sanitize_values,
+            preprocess_only=preprocess_only,
+            compile_only=compile_only,
+            emit_asm_or_ir=emit_asm_or_ir,
+            out_file=out_file,
+            finalize_stats=_finalize_stats,
+        )
+        return rc_out
+    finally:
+        if pgs_stats and not stats_finalized:
+            if rc_out != 0:
+                _finalize_stats(
+                    [],
+                    strict_flag=False,
+                    expected_override=max(len(c_sources), 1 if (cxx_sources or other_sources) else 0),
+                    reasons=[f"pgs-cc exited early with status {rc_out}"],
+                )
+            else:
+                _finalize_stats([], strict_flag=False, expected_override=0)
+
+
+def _run_compile(
+    *,
+    compiler_bin: str,
+    sdk: Optional[str],
+    is_cxx: bool,
+    pgs_cert: Optional[str],
+    pgs_key_file: Optional[str],
+    pgs_stats: Optional[str],
+    pgs_strict: bool,
+    pgs_auto_verify: bool,
+    pgs_verbose: bool,
+    clang_args: List[str],
+    c_sources: List[str],
+    cxx_sources: List[str],
+    other_sources: List[str],
+    sanitize_values: List[str],
+    preprocess_only: bool,
+    compile_only: bool,
+    emit_asm_or_ir: bool,
+    out_file: Optional[str],
+    finalize_stats,
+) -> int:
 
     # Dedicated path for -E / -M / -MM / -fsyntax-only: invoke Clang directly without
     # PGS pass or .i snapshotting so stdout/depfiles match plain Clang identically!
@@ -438,50 +628,148 @@ def main() -> int:
             else ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
         )
 
-        # Case 1: Single-file compile-only (-c / -S) with a certified .c source ->
-        # preprocess to immutable .i snapshot (emitting .d depfiles if requested!)
-        # and compile directly with -pgs-tu-sha256.
-        if compile_only and len(c_sources) == 1 and plugin_ok and pgs_cert:
-            src_real = Path(c_sources[0]).resolve()
-            snap_i = td / (src_real.stem + ".i")
-            rc, tu_sha, err = preprocess_snapshot(
-                src_real,
-                pp_flags,
-                abi_flags,
-                warn_flags,
-                dep_flags,
-                snap_sdk,
-                snap_i,
-                target_triple,
-                out_file,
-                target_flags=target_flags,
-            )
-            if rc != 0:
-                sys.stderr.write(err)
-                return rc
-            mismatch_hint = compute_tu_mismatch_hint(
-                cert_files, src_real, tu_sha, target_triple, pp_flags, abi_flags, actual_isysroot=snap_sdk
-            )
-            compile_i_args = strip_lang_flags(strip_pp_only_flags(clang_no_dep), all_lang=True)
-            replaced_args = [
-                str(snap_i) if a == c_sources[0] else a for a in compile_i_args
-            ]
-            cmd = [LLVM_CLANG]
-            if sdk:
-                cmd += ["-isysroot", sdk]
-            cmd += base_san_flags + [f"-fpass-plugin={PASS_PLUGIN}"] + replaced_args
-            cenv = build_pass_env(
-                cert=pgs_cert,
-                source_file=str(src_real),
-                tu_sha=tu_sha,
-                key_file=pgs_key_file,
-                stats_file=pgs_stats,
-                strict=pgs_strict,
-                tu_mismatch_hint=mismatch_hint,
-            )
-            if pgs_verbose:
-                print("[pgs-cc]", " ".join(cmd), file=sys.stderr)
-            return subprocess.run(cmd, env=cenv).returncode
+        # Case 1: Compile-only (-c / -S) with one or more .c sources ->
+        # preprocess each to an immutable .i snapshot (emitting .d depfiles if requested!)
+        # and compile directly with its own exact TU SHA-256 and per-TU stats file.
+        if compile_only and len(c_sources) >= 1 and not cxx_sources and not other_sources and plugin_ok and pgs_cert:
+            if len(c_sources) == 1:
+                src_real = Path(c_sources[0]).resolve()
+                snap_i = td / (src_real.stem + ".i")
+                rc, tu_sha, err = preprocess_snapshot(
+                    src_real,
+                    pp_flags,
+                    abi_flags,
+                    warn_flags,
+                    dep_flags,
+                    snap_sdk,
+                    snap_i,
+                    target_triple,
+                    out_file,
+                    target_flags=target_flags,
+                )
+                if rc != 0:
+                    finalize_stats([], strict_flag=False, expected_override=1, reasons=["preprocessing failed"])
+                    sys.stderr.write(err)
+                    return rc
+                mismatch_hint = compute_tu_mismatch_hint(
+                    cert_files, src_real, tu_sha, target_triple, pp_flags, abi_flags, actual_isysroot=snap_sdk
+                )
+                compile_i_args = strip_lang_flags(strip_pp_only_flags(clang_no_dep), all_lang=True)
+                replaced_args = [
+                    str(snap_i) if a == c_sources[0] else a for a in compile_i_args
+                ]
+                cmd = [LLVM_CLANG]
+                if sdk:
+                    cmd += ["-isysroot", sdk]
+                cmd += base_san_flags + [f"-fpass-plugin={PASS_PLUGIN}"] + replaced_args
+                single_st_path = td / "stats_single.json" if pgs_stats else None
+                cenv = build_pass_env(
+                    cert=pgs_cert,
+                    source_file=str(src_real),
+                    tu_sha=tu_sha,
+                    key_file=pgs_key_file,
+                    stats_file=str(single_st_path) if single_st_path else None,
+                    strict=pgs_strict,
+                    tu_mismatch_hint=mismatch_hint,
+                )
+                if pgs_verbose:
+                    print("[pgs-cc]", " ".join(cmd), file=sys.stderr)
+                cres = subprocess.run(cmd, env=cenv)
+                if cres.returncode != 0:
+                    finalize_stats([], strict_flag=False, expected_override=1, reasons=[f"compilation failed (exit {cres.returncode})"])
+                    return cres.returncode
+                if pgs_stats and single_st_path is not None:
+                    ok = finalize_stats([single_st_path], strict_flag=pgs_strict)
+                    if pgs_strict and not ok:
+                        return 1
+                return 0
+            else:
+                # Multi-file compile-only (-c a.c b.c): compile each .c independently with its own stats file
+                if out_file is not None:
+                    print("pgs-cc error: cannot specify -o with -c/-S and multiple input files", file=sys.stderr)
+                    return 1
+                raw_non_src_c: List[str] = []
+                idx_c = 0
+                while idx_c < len(clang_no_dep):
+                    a = clang_no_dep[idx_c]
+                    if a in ALL_VALUE_FLAGS and idx_c + 1 < len(clang_no_dep):
+                        raw_non_src_c.extend([a, clang_no_dep[idx_c + 1]])
+                        idx_c += 2
+                        continue
+                    if a in c_sources:
+                        idx_c += 1
+                        continue
+                    raw_non_src_c.append(a)
+                    idx_c += 1
+                compile_i_base = strip_lang_flags(strip_pp_only_flags(raw_non_src_c), all_lang=True)
+                per_tu_c_stats: List[Path] = []
+                emit_llvm = "-emit-llvm" in clang_args
+                if emit_llvm:
+                    out_ext = ".ll" if emit_asm_or_ir else ".bc"
+                else:
+                    out_ext = ".s" if emit_asm_or_ir else ".o"
+                for idx, src in enumerate(c_sources):
+                    src_real = Path(src).resolve()
+                    snap_i = td / f"tu_{idx}_{src_real.stem}.i"
+                    tu_out = src_real.stem + out_ext
+                    rc, tu_sha, err = preprocess_snapshot(
+                        src_real,
+                        pp_flags,
+                        abi_flags,
+                        warn_flags,
+                        dep_flags,
+                        snap_sdk,
+                        snap_i,
+                        target_triple,
+                        tu_out,
+                        target_flags=target_flags,
+                    )
+                    if rc != 0:
+                        finalize_stats(
+                            per_tu_c_stats,
+                            strict_flag=False,
+                            expected_override=len(c_sources),
+                            reasons=[f"preprocessing failed for {src_real.name}"],
+                        )
+                        sys.stderr.write(err)
+                        return rc
+                    mismatch_hint = compute_tu_mismatch_hint(
+                        cert_files, src_real, tu_sha, target_triple, pp_flags, abi_flags, actual_isysroot=snap_sdk
+                    )
+                    st_file_c: Optional[str] = None
+                    if pgs_stats:
+                        st_path_c = td / f"stats_c_{idx}.json"
+                        per_tu_c_stats.append(st_path_c)
+                        st_file_c = str(st_path_c)
+                    ccmd = [LLVM_CLANG]
+                    if sdk:
+                        ccmd += ["-isysroot", sdk]
+                    ccmd += base_san_flags + [f"-fpass-plugin={PASS_PLUGIN}"] + compile_i_base + [str(snap_i), "-o", tu_out]
+                    cenv = build_pass_env(
+                        cert=pgs_cert,
+                        source_file=str(src_real),
+                        tu_sha=tu_sha,
+                        key_file=pgs_key_file,
+                        stats_file=st_file_c,
+                        strict=pgs_strict,
+                        tu_mismatch_hint=mismatch_hint,
+                    )
+                    if pgs_verbose:
+                        print("[pgs-cc:compile]", " ".join(ccmd), file=sys.stderr)
+                    cres = subprocess.run(ccmd, env=cenv)
+                    if cres.returncode != 0:
+                        finalize_stats(
+                            per_tu_c_stats,
+                            strict_flag=False,
+                            expected_override=len(c_sources),
+                            reasons=[f"compilation failed for {src_real.name} (exit {cres.returncode})"],
+                        )
+                        return cres.returncode
+                if pgs_stats:
+                    ok = finalize_stats(per_tu_c_stats, strict_flag=pgs_strict)
+                    if pgs_strict and not ok:
+                        return 1
+                return 0
 
         # Case 2: Multi-file compile+link -> compile each certified .c via immutable .i -> .o
         # with its own exact TU SHA-256 and per-TU stats file, then aggregate stats & link!
@@ -507,6 +795,7 @@ def main() -> int:
             non_source_i_flags = strip_lang_flags(strip_pp_only_flags(non_source_flags), all_lang=True)
             obj_map: Dict[str, str] = {}
             per_tu_stats: List[Path] = []
+            expected_cert_tus = sum(1 for src in c_sources if str(Path(src).resolve()) in cert_files)
             for idx, src in enumerate(c_sources):
                 src_real = Path(src).resolve()
                 is_in_cert = str(src_real) in cert_files
@@ -527,6 +816,12 @@ def main() -> int:
                         target_flags=target_flags,
                     )
                     if rc != 0:
+                        finalize_stats(
+                            per_tu_stats,
+                            strict_flag=False,
+                            expected_override=expected_cert_tus,
+                            reasons=[f"preprocessing failed for {src_real.name}"],
+                        )
                         sys.stderr.write(err)
                         return rc
                     mismatch_hint = compute_tu_mismatch_hint(
@@ -565,11 +860,14 @@ def main() -> int:
                     print("[pgs-cc:compile]", " ".join(ccmd), file=sys.stderr)
                 cres = subprocess.run(ccmd, env=cenv)
                 if cres.returncode != 0:
+                    finalize_stats(
+                        per_tu_stats,
+                        strict_flag=False,
+                        expected_override=expected_cert_tus,
+                        reasons=[f"compilation failed for {src_real.name} (exit {cres.returncode})"],
+                    )
                     return cres.returncode
                 obj_map[src] = str(obj_out)
-
-            if pgs_stats and per_tu_stats:
-                aggregate_stats(per_tu_stats, pgs_stats)
 
             # Link step (use clang++ when linking C++ objects!)
             if cxx_sources:
@@ -602,7 +900,20 @@ def main() -> int:
                 lcmd.append(RT_LIB)
             if pgs_verbose:
                 print("[pgs-cc:link]", " ".join(lcmd), file=sys.stderr)
-            return subprocess.run(lcmd).returncode
+            lres = subprocess.run(lcmd)
+            if lres.returncode != 0:
+                finalize_stats(
+                    per_tu_stats,
+                    strict_flag=False,
+                    expected_override=expected_cert_tus,
+                    reasons=[f"link failed (exit {lres.returncode})"],
+                )
+                return lres.returncode
+            if pgs_stats:
+                ok = finalize_stats(per_tu_stats, strict_flag=pgs_strict)
+                if pgs_strict and not ok:
+                    return 1
+            return 0
 
         # Fallback / plain pass-through: preserve C language mode for .c files in mixed C/C++ builds!
         if (not compile_only) and (not emit_asm_or_ir) and is_cxx and c_sources and cxx_sources:
@@ -636,6 +947,7 @@ def main() -> int:
                 )
                 cres = subprocess.run(ccmd)
                 if cres.returncode != 0:
+                    finalize_stats([], strict_flag=False, expected_override=0, reasons=[f"compilation failed (exit {cres.returncode})"])
                     return cres.returncode
                 obj_map[src] = str(obj_out)
             fb_link_base = strip_lang_flags(clang_args, all_lang=False)
@@ -655,7 +967,14 @@ def main() -> int:
             lcmd = [LLVM_CLANGXX] + (["-isysroot", sdk] if sdk else []) + base_san_flags + link_args
             if rt_ok:
                 lcmd.append(RT_LIB)
-            return subprocess.run(lcmd).returncode
+            lres = subprocess.run(lcmd)
+            finalize_stats(
+                [],
+                strict_flag=False,
+                expected_override=0,
+                reasons=[f"link failed (exit {lres.returncode})"] if lres.returncode != 0 else None,
+            )
+            return lres.returncode
 
         cmd = [compiler_bin]
         if sdk:
@@ -664,12 +983,22 @@ def main() -> int:
         if Path(PAL_ROOT, "examples").exists():
             cmd += [f"-I{PAL_ROOT}/examples"]
         cenv = build_pass_env()
-        if plugin_ok and pgs_cert:
+        is_object_only_link = (
+            (not compile_only)
+            and (not emit_asm_or_ir)
+            and (not c_sources)
+            and (not cxx_sources)
+            and (not other_sources)
+        )
+        fb_st_path: Optional[Path] = None
+        if plugin_ok and pgs_cert and not is_object_only_link:
             cmd += [f"-fpass-plugin={PASS_PLUGIN}"]
+            if pgs_stats:
+                fb_st_path = td / "stats_fallback.json"
             cenv = build_pass_env(
                 cert=pgs_cert,
                 key_file=pgs_key_file,
-                stats_file=pgs_stats,
+                stats_file=str(fb_st_path) if fb_st_path else None,
                 strict=pgs_strict,
             )
         cmd += clang_args
@@ -677,7 +1006,24 @@ def main() -> int:
             cmd.append(RT_LIB)
         if pgs_verbose:
             print("[pgs-cc]", " ".join(cmd), file=sys.stderr)
-        return subprocess.run(cmd, env=cenv).returncode
+        fres = subprocess.run(cmd, env=cenv)
+        if fres.returncode != 0:
+            exp = 1 if fb_st_path is not None else 0
+            finalize_stats(
+                [],
+                strict_flag=False,
+                expected_override=exp,
+                reasons=[f"compilation failed (exit {fres.returncode})"],
+            )
+            return fres.returncode
+        if pgs_stats:
+            if fb_st_path is not None:
+                ok = finalize_stats([fb_st_path], strict_flag=pgs_strict)
+                if pgs_strict and not ok:
+                    return 1
+            else:
+                finalize_stats([], strict_flag=pgs_strict)
+        return 0
     finally:
         tmp_dir.cleanup()
 

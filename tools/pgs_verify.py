@@ -4,7 +4,7 @@ pgs-verify: Proof-Guided Sanitizer verification engine.
 
 Analyzes C source files annotated with PAL (pal.h), verifies candidate functions
 with PAL + F* (--report_assumes error, zero admits, no #ifndef C2PULSE divergence),
-extracts O(1)-checkable boundary preconditions, and emits a SHA-256-bound
+extracts entry-checkable boundary preconditions, and emits a SHA-256-bound
 pgs-cert.json certificate for libPgsPass.dylib.
 """
 

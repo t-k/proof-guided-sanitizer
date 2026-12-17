@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""
+Real PAL + F* end-to-end proof smoke test for CI / release verification.
+
+Verifies one representative PAL-annotated kernel from real proof generation
+(`pgs-verify` invoking `pal` + `fstar.exe --report_assumes error` with HMAC signing),
+through `pgs-cc --pgs-strict --pgs-stats`, audit JSON completeness checking,
+and runtime execution of valid + boundary-violation (OOB / overlap) cases.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+PGS_VERIFY = str(REPO / "bin" / "pgs-verify")
+PGS_CC = str(REPO / "bin" / "pgs-cc")
+
+
+def run(cmd, env=None):
+    return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+
+def main() -> int:
+    for tool in ("pal", "fstar.exe"):
+        if not shutil.which(tool):
+            print(f"ERROR: required tool '{tool}' not found in PATH", file=sys.stderr)
+            return 1
+
+    with tempfile.TemporaryDirectory(prefix="pgs_real_proof_") as td:
+        td_path = Path(td)
+        kernel_c = td_path / "rep_kernel.c"
+        kernel_c.write_text(
+            '#include <stddef.h>\n'
+            '#include <stdint.h>\n'
+            '#include "pal.h"\n'
+            '\n'
+            'void add_one_u16(_array int32_t *dst, _array const uint16_t *src, size_t len)\n'
+            '    _requires(dst._length >= len && src._length >= len)\n'
+            '{\n'
+            '    size_t i = 0;\n'
+            '    while (i < len)\n'
+            '        _invariant(_live(i) && i <= len && dst._length >= len && src._length >= len)\n'
+            '        _decreases(len - i)\n'
+            '    {\n'
+            '        dst[i] = (int32_t)src[i] + 1;\n'
+            '        i = i + 1;\n'
+            '    }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+
+        driver_c = td_path / "rep_driver.c"
+        driver_c.write_text(
+            '#include <assert.h>\n'
+            '#include <stddef.h>\n'
+            '#include <stdint.h>\n'
+            '#include <stdlib.h>\n'
+            '#include <string.h>\n'
+            '\n'
+            'extern void add_one_u16(int32_t *dst, const uint16_t *src, size_t len);\n'
+            '\n'
+            'int main(int argc, char **argv) {\n'
+            '    if (argc < 2) return 2;\n'
+            '    if (strcmp(argv[1], "ok") == 0) {\n'
+            '        uint16_t src[16];\n'
+            '        int32_t dst[16];\n'
+            '        for (size_t i = 0; i < 16; i++) src[i] = (uint16_t)(i * 3);\n'
+            '        add_one_u16(dst, src, 16);\n'
+            '        for (size_t i = 0; i < 16; i++) assert(dst[i] == (int32_t)(i * 3 + 1));\n'
+            '        add_one_u16(NULL, NULL, 0);\n'
+            '        return 0;\n'
+            '    }\n'
+            '    if (strcmp(argv[1], "oob") == 0) {\n'
+            '        uint16_t *src = (uint16_t *)calloc(16, sizeof(uint16_t));\n'
+            '        int32_t *dst = (int32_t *)calloc(15, sizeof(int32_t));\n'
+            '        add_one_u16(dst, src, 16);\n'
+            '        free(src);\n'
+            '        free(dst);\n'
+            '        return 0;\n'
+            '    }\n'
+            '    if (strcmp(argv[1], "overlap") == 0) {\n'
+            '        int32_t buf[32] = {0};\n'
+            '        add_one_u16(buf, (const uint16_t *)buf, 16);\n'
+            '        return 0;\n'
+            '    }\n'
+            '    return 2;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+
+        key_path = td_path / "real_proof.key"
+        key_path.write_text("pgs-real-proof-ci-hmac-key\n", encoding="utf-8")
+        cert_path = td_path / "rep_kernel.cert.json"
+        stats_path = td_path / "rep_kernel.stats.json"
+        bin_path = td_path / "rep_app"
+
+        # 1. Generate a real PAL + F* proof certificate (no cache, HMAC-signed)
+        r_ver = run([
+            PGS_VERIFY,
+            "-v",
+            "--key-file",
+            str(key_path),
+            "-o",
+            str(cert_path),
+            str(kernel_c),
+            "--",
+            "-std=c11",
+        ])
+        assert r_ver.returncode == 0, f"pgs-verify failed:\n{r_ver.stdout}\n{r_ver.stderr}"
+        assert cert_path.exists() and Path(str(cert_path) + ".sig").exists()
+
+        cert = json.loads(cert_path.read_text(encoding="utf-8"))
+        assert cert["schema_version"] == 3, cert
+        f_entry = cert["files"][str(kernel_c.resolve())]
+        fn_entry = f_entry["functions"]["add_one_u16"]
+        assert fn_entry["status"] == "verified", fn_entry
+        assert len(fn_entry["regions"]) == 2 and len(fn_entry["disjoint_pairs"]) == 1, fn_entry
+        print("[PASS] real PAL + F* proof certificate generated and HMAC-signed")
+
+        # 2. Compile & link with pgs-cc --pgs-strict --pgs-stats
+        r_cc = run([
+            PGS_CC,
+            f"--pgs-cert={cert_path}",
+            f"--pgs-key-file={key_path}",
+            f"--pgs-stats={stats_path}",
+            "--pgs-strict",
+            "-std=c11",
+            "-O3",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            str(kernel_c),
+            str(driver_c),
+            "-o",
+            str(bin_path),
+        ])
+        assert r_cc.returncode == 0, f"pgs-cc strict build failed:\n{r_cc.stdout}\n{r_cc.stderr}"
+
+        # 3. Verify audit report completeness and elision counts
+        stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        assert stats["expected_tus"] == 1, stats
+        assert stats["reported_tus"] == 1, stats
+        assert stats["complete"] is True, stats
+        assert stats["verified_functions"] == 1, stats
+        assert stats["asan_elided_functions"] == 1, stats
+        assert stats["boundary_region_checks"] >= 2, stats
+        print(
+            "[PASS] audit report complete: "
+            f"verified_functions={stats['verified_functions']}, "
+            f"asan_elided_functions={stats['asan_elided_functions']}, "
+            f"boundary_region_checks={stats['boundary_region_checks']}, "
+            f"reported_tus={stats['reported_tus']}/{stats['expected_tus']}"
+        )
+
+        # 4. Execute valid + boundary violation cases
+        r_ok = run([str(bin_path), "ok"])
+        assert r_ok.returncode == 0, f"valid case failed:\n{r_ok.stdout}\n{r_ok.stderr}"
+
+        r_oob = run([str(bin_path), "oob"])
+        assert r_oob.returncode != 0 and "region-poisoned" in (r_oob.stderr + r_oob.stdout), (
+            f"OOB case failed (rc={r_oob.returncode}):\n{r_oob.stderr}{r_oob.stdout}"
+        )
+
+        r_ovl = run([str(bin_path), "overlap"])
+        assert r_ovl.returncode != 0 and "overlapping-buffers" in (r_ovl.stderr + r_ovl.stdout), (
+            f"Overlap case failed (rc={r_ovl.returncode}):\n{r_ovl.stderr}{r_ovl.stdout}"
+        )
+        print("[PASS] runtime execution: valid OK, boundary OOB (region-poisoned) and overlap caught")
+
+    print("\nREAL PAL + F* PROOF SMOKE TEST PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

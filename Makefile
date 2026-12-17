@@ -23,8 +23,11 @@ TF_ROOT ?= $(HOME)/work/targeted-fuzzing
 PULSE_EQUIV_ROOT ?= $(HOME)/work/pulse-equiv
 PASS_PLUGIN := build/libPgsPass.$(PLUGIN_EXT)
 CADICAL ?= $(shell command -v cadical 2>/dev/null || echo cadical)
+FUZZ_RUNS ?= 4000000
+FUZZ_SEED ?= 1
+FUZZ_MAX_LEN ?= 1024
 
-.PHONY: all build-pgs verify-pgs test-pgs test-ci bench-pgs bench-fuzz bench-fuzz-tf test-fuzz-tf fuzz-rt equiv-rt cbmc-rt tla pict mutation-rt clean
+.PHONY: all build-pgs verify-pgs test-pgs test-ci test-real-proof bench-pgs bench-fuzz bench-fuzz-tf test-fuzz-tf fuzz-rt equiv-rt cbmc-rt tla pict mutation-rt clean
 
 all: build-pgs tla pict cbmc-rt verify-pgs test-pgs test-ci
 
@@ -55,6 +58,8 @@ pict:
 	pict-check models/pgs_cc_werror.pict models/pgs_cc_werror.seed.tsv build/pict/pgs_cc_werror.tsv
 	pict models/pgs_verify_flags.pict /e:models/pgs_verify_flags.seed.tsv > build/pict/pgs_verify_flags.tsv
 	pict-check models/pgs_verify_flags.pict models/pgs_verify_flags.seed.tsv build/pict/pgs_verify_flags.tsv
+	pict models/pgs_stats_agg.pict /e:models/pgs_stats_agg.seed.tsv > build/pict/pgs_stats_agg.tsv
+	pict-check models/pgs_stats_agg.pict models/pgs_stats_agg.seed.tsv build/pict/pgs_stats_agg.tsv
 
 cbmc-rt:
 	PATH=/usr/bin:$$PATH cbmc -DPGS_NO_ASAN_LINK -Iruntime tests/cbmc_rt_harness.c runtime/pgs_rt.c \
@@ -74,38 +79,50 @@ test-ci: build-pgs
 	./build/test_rt_math
 	PGS_CLANG=$(LLVM_CLANG) PGS_CLANGXX=$(LLVM_CLANGXX) python3 tests/test_ci_portable.py
 
+test-real-proof: build-pgs
+	PGS_CLANG=$(LLVM_CLANG) PGS_CLANGXX=$(LLVM_CLANGXX) PAL_ROOT=$(PAL_ROOT) python3 tests/test_real_proof_ci.py
+
 bench-pgs: build-pgs verify-pgs
 	$(LLVM_CLANG) $(SYSROOT_FLAG) -I$(PAL_ROOT)/examples -O3 examples/kernels.c benchmarks/bench_suite.c -o build/bench_native
 	$(LLVM_CLANG) $(SYSROOT_FLAG) -I$(PAL_ROOT)/examples -O3 -fsanitize=address,undefined -fno-sanitize-recover=all examples/kernels.c benchmarks/bench_suite.c -o build/bench_asan
-	./bin/pgs-cc --pgs-cert=build/kernels.cert.json -O3 examples/kernels.c benchmarks/bench_suite.c -o build/bench_pgs
+	PGS_CLANG=$(LLVM_CLANG) ./bin/pgs-cc --pgs-cert=build/kernels.cert.json --pgs-strict --pgs-stats=build/bench_pgs.stats.json -O3 examples/kernels.c benchmarks/bench_suite.c -o build/bench_pgs
+	@echo "=== BENCHMARK METADATA ==="
+	@echo "compiler: $(LLVM_CLANG) ($$($(LLVM_CLANG) --version | head -n 1))"
+	@python3 -c 'import json, sys; st=json.load(open("build/bench_pgs.stats.json")); ok=(st.get("complete") is True and st.get("verified_functions", 0) >= 5 and st.get("asan_elided_functions", 0) >= 5); print("pgs_stats: verified_functions=%s, asan_elided_functions=%s, reported_tus=%s/%s, complete=%s" % (st["verified_functions"], st["asan_elided_functions"], st["reported_tus"], st["expected_tus"], st["complete"])); sys.exit(0 if ok else 1)'
 	@echo "=== NATIVE -O3 ===" && ./build/bench_native
 	@echo "=== ASAN+UBSAN -O3 ===" && ./build/bench_asan
 	@echo "=== PGS (Proof-Guided Sanitizer) -O3 ===" && ./build/bench_pgs
 
 bench-fuzz: build-pgs verify-pgs
 	$(LLVM_CLANG) $(SYSROOT_FLAG) -I$(PAL_ROOT)/examples -O3 -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_asan
-	./bin/pgs-cc --pgs-cert=build/kernels.cert.json -O3 -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_pgs
-	@echo "=== libFuzzer + Standard ASan+UBSan (1,000,000 runs) ==="
-	./build/fuzz_asan -runs=1000000 -max_len=1024 -print_final_stats=1 > build/fuzz_asan.log 2>&1
-	grep -E "DONE|exec/s|stat::" build/fuzz_asan.log
-	@echo "=== libFuzzer + Proof-Guided Sanitizer (1,000,000 runs) ==="
-	./build/fuzz_pgs -runs=1000000 -max_len=1024 -print_final_stats=1 > build/fuzz_pgs.log 2>&1
-	grep -E "DONE|exec/s|stat::" build/fuzz_pgs.log
+	PGS_CLANG=$(LLVM_CLANG) ./bin/pgs-cc --pgs-cert=build/kernels.cert.json --pgs-strict --pgs-stats=build/fuzz_pgs.stats.json -O3 -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_pgs
+	python3 benchmarks/run_fuzz_bench.py \
+		--label "libFuzzer + Standard ASan+UBSan ($(FUZZ_RUNS) runs, seed=$(FUZZ_SEED))" \
+		--compiler "$(LLVM_CLANG)" --bin ./build/fuzz_asan --log build/fuzz_asan.log \
+		--runs "$(FUZZ_RUNS)" --seed "$(FUZZ_SEED)" --max-len "$(FUZZ_MAX_LEN)"
+	python3 benchmarks/run_fuzz_bench.py \
+		--label "libFuzzer + Proof-Guided Sanitizer ($(FUZZ_RUNS) runs, seed=$(FUZZ_SEED))" \
+		--compiler "$(LLVM_CLANG)" --bin ./build/fuzz_pgs --log build/fuzz_pgs.log \
+		--runs "$(FUZZ_RUNS)" --seed "$(FUZZ_SEED)" --max-len "$(FUZZ_MAX_LEN)" \
+		--stats build/fuzz_pgs.stats.json --min-verified 5
 
 bench-fuzz-tf: build-pgs verify-pgs
 	@test -x "$(TF_ROOT)/bin/tf-cc" || { echo "targeted-fuzzing not found at $(TF_ROOT) (set TF_ROOT=...)"; exit 1; }
 	TF_REAL_CC=$(LLVM_CLANG) "$(TF_ROOT)/bin/tf-cc" $(SYSROOT_FLAG) -I$(PAL_ROOT)/examples -O3 -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_asan_tf
-	TF_REAL_CC=./bin/pgs-cc "$(TF_ROOT)/bin/tf-cc" --pgs-cert=build/kernels.cert.json --pgs-strict -O3 -Wall -Wextra -Werror -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_pgs_tf
-	@echo "=== targeted-fuzzing (libtf_fuzzer) + Standard ASan+UBSan (1,000,000 runs, seed=1) ==="
-	./build/fuzz_asan_tf -seed=1 -runs=1000000 -max_len=1024 -print_final_stats=1 > build/fuzz_asan_tf.log 2>&1
-	grep -E "DONE|exec/s|stat::" build/fuzz_asan_tf.log
-	@echo "=== targeted-fuzzing (libtf_fuzzer) + Proof-Guided Sanitizer (1,000,000 runs, seed=1) ==="
-	./build/fuzz_pgs_tf -seed=1 -runs=1000000 -max_len=1024 -print_final_stats=1 > build/fuzz_pgs_tf.log 2>&1
-	grep -E "DONE|exec/s|stat::" build/fuzz_pgs_tf.log
+	PGS_CLANG=$(LLVM_CLANG) TF_REAL_CC=./bin/pgs-cc "$(TF_ROOT)/bin/tf-cc" --pgs-cert=build/kernels.cert.json --pgs-strict --pgs-stats=build/fuzz_pgs_tf.stats.json -O3 -Wall -Wextra -Werror -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_pgs_tf
+	python3 benchmarks/run_fuzz_bench.py \
+		--label "targeted-fuzzing (libtf_fuzzer) + Standard ASan+UBSan ($(FUZZ_RUNS) runs, seed=$(FUZZ_SEED))" \
+		--compiler "$(LLVM_CLANG)" --bin ./build/fuzz_asan_tf --log build/fuzz_asan_tf.log \
+		--runs "$(FUZZ_RUNS)" --seed "$(FUZZ_SEED)" --max-len "$(FUZZ_MAX_LEN)"
+	python3 benchmarks/run_fuzz_bench.py \
+		--label "targeted-fuzzing (libtf_fuzzer) + Proof-Guided Sanitizer ($(FUZZ_RUNS) runs, seed=$(FUZZ_SEED))" \
+		--compiler "$(LLVM_CLANG)" --bin ./build/fuzz_pgs_tf --log build/fuzz_pgs_tf.log \
+		--runs "$(FUZZ_RUNS)" --seed "$(FUZZ_SEED)" --max-len "$(FUZZ_MAX_LEN)" \
+		--stats build/fuzz_pgs_tf.stats.json --min-verified 5
 
 test-fuzz-tf: build-pgs verify-pgs
 	@test -x "$(TF_ROOT)/bin/tf-cc" || { echo "targeted-fuzzing not found at $(TF_ROOT) (set TF_ROOT=...)"; exit 1; }
-	TF_REAL_CC=./bin/pgs-cc "$(TF_ROOT)/bin/tf-cc" --pgs-cert=build/kernels.cert.json --pgs-strict -O2 -Wall -Wextra -Werror -DPGS_FUZZ_INJECT_OOB -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_pgs_tf_oob
+	PGS_CLANG=$(LLVM_CLANG) TF_REAL_CC=./bin/pgs-cc "$(TF_ROOT)/bin/tf-cc" --pgs-cert=build/kernels.cert.json --pgs-strict -O2 -Wall -Wextra -Werror -DPGS_FUZZ_INJECT_OOB -fsanitize=address,undefined,fuzzer -fno-sanitize-recover=all examples/kernels.c benchmarks/fuzz_target.c -o build/fuzz_pgs_tf_oob
 	@printf 'PGS!A' > build/tf_oob_seed.bin
 	@if ./build/fuzz_pgs_tf_oob build/tf_oob_seed.bin > build/fuzz_pgs_tf_oob.log 2>&1; then \
 		echo "ERROR: expected targeted-fuzzing to trigger boundary OOB"; exit 1; \

@@ -1320,7 +1320,7 @@ public:
             }
         }
 
-        // Phase 3: Replace public entry bodies with O(1) boundary guard wrappers
+        // Phase 3: Replace public entry bodies with single-entry bulk boundary guard wrappers
         // and verify IR integrity on every transformed function.
         for (auto &[F, FC] : Worklist) {
             Function *VerifiedF = VerifiedMap[F];

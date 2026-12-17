@@ -1,0 +1,7 @@
+# PGS stats aggregation completeness & stale-output prevention PICT model
+TuCount: One, Two
+ReportState: AllOk, PartialMissing, PartialCorrupt, AllMissing, AllCorrupt
+PriorOutput: Absent, Stale
+StrictMode: Warn, Strict
+
+IF [TuCount] = "One" THEN [ReportState] <> "PartialMissing" AND [ReportState] <> "PartialCorrupt";

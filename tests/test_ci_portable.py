@@ -2,8 +2,8 @@
 """
 Portable CI end-to-end test suite for Proof-Guided Sanitizer.
 Runs on both Linux (libPgsPass.so) and macOS (libPgsPass.dylib) without requiring PAL/F*.
-Verifies PassPlugin elision, O(1) boundary guards, HMAC-SHA256, TU SHA-256 + ABI flags,
--MMD -MF depfiles, -E mode, --version probes, pgs-cxx mixed C/C++, and multi-TU stats.
+Verifies PassPlugin elision, single-entry boundary guards, HMAC-SHA256, TU SHA-256 + ABI flags,
+-MMD -MF depfiles, -E mode, --version probes, pgs-cxx mixed C/C++, and multi-TU stats completeness.
 """
 
 import hashlib
@@ -206,6 +206,7 @@ def main() -> int:
         assert res.returncode == 0, f"CI strict build failed:\n{res.stderr}"
         st = json.loads(stats_path.read_text(encoding="utf-8"))
         assert st["asan_elided_functions"] == 3 and st["ubsan_checks_kept"] >= 1, st
+        assert st["expected_tus"] == 1 and st["reported_tus"] == 1 and st["complete"] is True, st
         print("[PASS] LLVM PassPlugin elision + HMAC-SHA256 + stats verified")
 
         # 3. Execute valid + bug cases
@@ -1067,6 +1068,286 @@ def main() -> int:
         )
 
         print(f"[PASS] pgs-verify flag passthrough, PICT matrix ({len(vf_pict_rows)} cases), and TU SHA-256 mismatch hints verified")
+
+        # 12. P1 regression (O23): aggregate_stats completeness, stale-output overwrite, and stderr diagnostics
+        import contextlib
+        import io
+        from pgs_cc import aggregate_stats
+
+        st_pict_rows = [
+            ("Two", "AllOk", "Absent", "Warn"),
+            ("Two", "PartialMissing", "Absent", "Warn"),
+            ("Two", "AllMissing", "Stale", "Warn"),
+            ("Two", "PartialMissing", "Stale", "Strict"),
+            ("Two", "AllCorrupt", "Stale", "Strict"),
+            ("One", "AllOk", "Stale", "Strict"),
+            ("One", "AllMissing", "Stale", "Warn"),
+            ("Two", "PartialCorrupt", "Stale", "Warn"),
+            ("One", "AllMissing", "Absent", "Strict"),
+            ("One", "AllCorrupt", "Absent", "Warn"),
+            ("Two", "PartialCorrupt", "Absent", "Strict"),
+        ]
+        st_pict_tsv = REPO / "build" / "pict" / "pgs_stats_agg.tsv"
+        if st_pict_tsv.exists():
+            st_lines = [
+                tuple(ln.strip().split("\t"))
+                for ln in st_pict_tsv.read_text(encoding="utf-8").splitlines()[1:]
+                if ln.strip()
+            ]
+            assert st_lines == st_pict_rows, "Embedded PICT rows drifted from build/pict/pgs_stats_agg.tsv"
+
+        def _make_tu_stats(source_file: str, verified_functions: int) -> dict:
+            return {
+                "source_file": source_file,
+                "verified_functions": verified_functions,
+                "unverified_functions": 0,
+                "asan_elided_functions": verified_functions,
+                "ubsan_checks_removed": 0,
+                "ubsan_checks_kept": 0,
+                "boundary_region_checks": 0,
+                "boundary_disjoint_checks": 0,
+                "boundary_scalar_checks": 0,
+                "internal_direct_calls": 0,
+            }
+
+        st_dir = td_path / "stats_agg"
+        st_dir.mkdir()
+        for idx, (tu_cnt, rep_state, prior_out, smode) in enumerate(st_pict_rows):
+            cdir = st_dir / f"case_{idx}"
+            cdir.mkdir()
+            out_file = cdir / "audit.json"
+            if prior_out == "Stale":
+                out_file.write_text(
+                    json.dumps({"verified_functions": 91, "complete": True, "expected_tus": 1, "reported_tus": 1}) + "\n",
+                    encoding="utf-8",
+                )
+            p1 = cdir / "tu0.json"
+            p2 = cdir / "tu1.json"
+            paths = [p1] if tu_cnt == "One" else [p1, p2]
+            if rep_state == "AllOk":
+                p1.write_text(json.dumps(_make_tu_stats("a.c", 5)), encoding="utf-8")
+                if tu_cnt == "Two":
+                    p2.write_text(json.dumps(_make_tu_stats("b.c", 4)), encoding="utf-8")
+            elif rep_state == "PartialMissing":
+                p1.write_text(json.dumps(_make_tu_stats("a.c", 5)), encoding="utf-8")
+            elif rep_state == "PartialCorrupt":
+                p1.write_text(json.dumps(_make_tu_stats("a.c", 5)), encoding="utf-8")
+                p2.write_text("{not-valid-json", encoding="utf-8")
+            elif rep_state == "AllCorrupt":
+                p1.write_text("[1, 2, 3]", encoding="utf-8")
+                if tu_cnt == "Two":
+                    bad_bool = _make_tu_stats("b.c", 4)
+                    bad_bool["verified_functions"] = True
+                    p2.write_text(json.dumps(bad_bool), encoding="utf-8")
+
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                ok = aggregate_stats(paths, str(out_file), strict=(smode == "Strict"))
+            err_txt = err_buf.getvalue()
+            assert out_file.exists(), f"stats PICT row {idx} did not write output file"
+            data = json.loads(out_file.read_text(encoding="utf-8"))
+
+            exp_tus = 1 if tu_cnt == "One" else 2
+            assert data["expected_tus"] == exp_tus, (idx, data)
+            if rep_state == "AllOk":
+                assert ok is True and data["complete"] is True and data["reported_tus"] == exp_tus
+                assert data["verified_functions"] == (5 if tu_cnt == "One" else 9)
+                assert err_txt == "", f"Unexpected stderr on AllOk: {err_txt}"
+            elif rep_state in ("PartialMissing", "PartialCorrupt"):
+                assert ok is False and data["complete"] is False and data["reported_tus"] == 1
+                assert data["verified_functions"] == 5
+                expected_prefix = "PGS strict error:" if smode == "Strict" else "PGS warning:"
+                assert expected_prefix in err_txt and "reported 1/2 TUs" in err_txt, err_txt
+            else:
+                assert ok is False and data["complete"] is False and data["reported_tus"] == 0
+                assert data["verified_functions"] == 0, f"Stale value leaked on {rep_state}: {data}"
+                assert data["files"] == []
+                expected_prefix = "PGS strict error:" if smode == "Strict" else "PGS warning:"
+                assert expected_prefix in err_txt and f"reported 0/{exp_tus} TUs" in err_txt, err_txt
+
+        # Malformed per-TU objects ({}, missing counter, negative, float, string, 1e999) must be rejected
+        malformed_payloads = [
+            ("empty_obj", "{}"),
+            ("missing_counter", json.dumps({"source_file": "a.c", "verified_functions": 5})),
+            ("negative", json.dumps({**_make_tu_stats("a.c", 5), "verified_functions": -1})),
+            ("float", json.dumps({**_make_tu_stats("a.c", 5), "verified_functions": 1.5})),
+            ("num_string", json.dumps({**_make_tu_stats("a.c", 5), "verified_functions": "5"})),
+            ("overflow_float", '{"source_file":"a.c","verified_functions":1e999,"unverified_functions":0,"asan_elided_functions":0,"ubsan_checks_removed":0,"ubsan_checks_kept":0,"boundary_region_checks":0,"boundary_disjoint_checks":0,"boundary_scalar_checks":0,"internal_direct_calls":0}'),
+        ]
+        for label, payload in malformed_payloads:
+            mp = st_dir / f"mal_{label}.json"
+            mo = st_dir / f"mal_{label}_out.json"
+            mp.write_text(payload, encoding="utf-8")
+            mo.write_text(json.dumps({"verified_functions": 91, "complete": True}) + "\n", encoding="utf-8")
+            eb = io.StringIO()
+            with contextlib.redirect_stderr(eb):
+                mok = aggregate_stats([mp], str(mo), strict=True)
+            md = json.loads(mo.read_text(encoding="utf-8"))
+            assert mok is False and md["complete"] is False and md["reported_tus"] == 0 and md["verified_functions"] == 0, (label, md)
+            assert "PGS strict error:" in eb.getvalue(), (label, eb.getvalue())
+
+        # End-to-end: single-TU compile-only (-c) with --pgs-stats <path> and 0-certified-TU overwrite of stale file
+        single_stats = st_dir / "single_compile.json"
+        single_stats.write_text(json.dumps({"verified_functions": 91}) + "\n", encoding="utf-8")
+        r_sc = run([
+            PGS_CC, f"--pgs-cert={cert_path}", "--pgs-strict",
+            "--pgs-stats", str(single_stats), "-O2", "-c", str(kern_c), "-o", str(st_dir / "k.o"),
+        ])
+        assert r_sc.returncode == 0, f"single-TU --pgs-stats failed:\n{r_sc.stderr}"
+        sc_data = json.loads(single_stats.read_text(encoding="utf-8"))
+        assert sc_data["expected_tus"] == 1 and sc_data["reported_tus"] == 1 and sc_data["complete"] is True
+        assert sc_data["verified_functions"] == 3, sc_data
+
+        zero_tu_stats = st_dir / "zero_tu.json"
+        zero_tu_stats.write_text(json.dumps({"verified_functions": 91}) + "\n", encoding="utf-8")
+        r_zt = run([
+            PGS_CC, f"--pgs-cert={cert_path}", f"--pgs-stats={zero_tu_stats}",
+            "-O2", str(drv_c), str(st_dir / "k.o"), "-o", str(st_dir / "zero_tu_app"),
+        ])
+        assert r_zt.returncode == 0, f"0-certified-TU compile+link failed:\n{r_zt.stderr}"
+        zt_data = json.loads(zero_tu_stats.read_text(encoding="utf-8"))
+        assert zt_data["expected_tus"] == 0 and zt_data["reported_tus"] == 0 and zt_data["complete"] is True
+        assert zt_data["verified_functions"] == 0, zt_data
+
+        # Object-only link with --pgs-strict and --pgs-stats must succeed with expected_tus=0 and overwrite stale file
+        r_drv_o = run([PGS_CC, "-O2", "-c", str(drv_c), "-o", str(st_dir / "drv.o")])
+        assert r_drv_o.returncode == 0, r_drv_o.stderr
+        obj_link_stats = st_dir / "obj_link.json"
+        obj_link_stats.write_text(json.dumps({"verified_functions": 91, "complete": True}) + "\n", encoding="utf-8")
+        r_ol = run([
+            PGS_CC, f"--pgs-cert={cert_path}", "--pgs-strict", f"--pgs-stats={obj_link_stats}",
+            str(st_dir / "k.o"), str(st_dir / "drv.o"), "-o", str(st_dir / "obj_link_app"),
+        ])
+        assert r_ol.returncode == 0, f"object-only strict link failed:\n{r_ol.stderr}"
+        ol_data = json.loads(obj_link_stats.read_text(encoding="utf-8"))
+        assert ol_data["expected_tus"] == 0 and ol_data["reported_tus"] == 0 and ol_data["complete"] is True and ol_data["verified_functions"] == 0, ol_data
+
+        # Compile without cert must overwrite stale stats file
+        nocert_stats = st_dir / "nocert.json"
+        nocert_stats.write_text(json.dumps({"verified_functions": 91, "complete": True}) + "\n", encoding="utf-8")
+        r_nc = run([PGS_CC, f"--pgs-stats={nocert_stats}", "-O2", "-c", str(kern_c), "-o", str(st_dir / "nc.o")])
+        assert r_nc.returncode == 0, r_nc.stderr
+        nc_data = json.loads(nocert_stats.read_text(encoding="utf-8"))
+        assert nc_data["expected_tus"] == 0 and nc_data["reported_tus"] == 0 and nc_data["complete"] is True and nc_data["verified_functions"] == 0, nc_data
+
+        # Compile failure must overwrite stale stats file with complete=False
+        fail_c = st_dir / "syntax_fail.c"
+        fail_c.write_text("int broken_fn(void) { return undeclared_sym(); }\n", encoding="utf-8")
+        fail_stats = st_dir / "fail_stats.json"
+        fail_stats.write_text(json.dumps({"verified_functions": 91, "complete": True}) + "\n", encoding="utf-8")
+        r_fl = run([PGS_CC, f"--pgs-cert={cert_path}", f"--pgs-stats={fail_stats}", "-c", str(fail_c), "-o", str(st_dir / "fail.o")])
+        assert r_fl.returncode != 0
+        fl_data = json.loads(fail_stats.read_text(encoding="utf-8"))
+        assert fl_data["complete"] is False and fl_data["verified_functions"] == 0, fl_data
+
+        # Missing argument for --pgs-stats before another flag (-c, -o, --pgs-strict) or empty --pgs-stats= must error
+        for bad_args in (
+            ["--pgs-stats", "--pgs-strict", "-c", str(kern_c)],
+            ["--pgs-stats", "-c", str(kern_c)],
+            ["--pgs-stats", "-o", str(st_dir / "ms.o"), "-c", str(kern_c)],
+            ["--pgs-stats=", "-c", str(kern_c)],
+        ):
+            r_ms = run([PGS_CC, *bad_args])
+            assert r_ms.returncode != 0 and "--pgs-stats" in r_ms.stderr, (bad_args, r_ms.stderr)
+
+        # Early failure (HMAC mismatch in strict mode) must overwrite stale stats with complete=False
+        hmac_fail_stats = st_dir / "hmac_fail.json"
+        hmac_fail_stats.write_text(json.dumps({"verified_functions": 91, "complete": True}) + "\n", encoding="utf-8")
+        bad_key = st_dir / "wrong.key"
+        bad_key.write_text("wrong-key\n", encoding="utf-8")
+        r_hf = run([
+            PGS_CC, f"--pgs-cert={cert_path}", f"--pgs-key-file={bad_key}",
+            "--pgs-strict", f"--pgs-stats={hmac_fail_stats}", "-c", str(kern_c), "-o", str(st_dir / "hf.o"),
+        ])
+        assert r_hf.returncode != 0
+        hf_data = json.loads(hmac_fail_stats.read_text(encoding="utf-8"))
+        assert hf_data["complete"] is False and hf_data["verified_functions"] == 0, hf_data
+
+        # Link failure after successful TU compilation must record complete=False (not leave complete=True)
+        link_fail_c = st_dir / "undef_caller.c"
+        link_fail_c.write_text("extern void nonexistent_symbol_xyz(void); int main(void) { nonexistent_symbol_xyz(); return 0; }\n", encoding="utf-8")
+        link_fail_stats = st_dir / "link_fail.json"
+        link_fail_stats.write_text(json.dumps({"verified_functions": 91, "complete": True}) + "\n", encoding="utf-8")
+        r_lf = run([
+            PGS_CC, f"--pgs-cert={cert_path}", f"--pgs-stats={link_fail_stats}",
+            "-O2", str(kern_c), str(link_fail_c), "-o", str(st_dir / "lf_app"),
+        ])
+        assert r_lf.returncode != 0
+        lf_data = json.loads(link_fail_stats.read_text(encoding="utf-8"))
+        assert lf_data["complete"] is False, lf_data
+
+        # Multi-file compile-only (-c a.c b.c) aggregates both TUs instead of overwriting one stats file
+        mc_dir = st_dir / "multi_c_only"
+        mc_dir.mkdir()
+        mc_a = mc_dir / "a.c"
+        mc_b = mc_dir / "b.c"
+        mc_a.write_text("int fn_a(int x) { return x + 1; }\n", encoding="utf-8")
+        mc_b.write_text("int fn_b1(int x) { return x + 2; }\nint fn_b2(int x) { return x + 3; }\n", encoding="utf-8")
+        mc_cert = mc_dir / "mc.cert.json"
+        mc_cert.write_text(
+            json.dumps({
+                "schema_version": 3,
+                "verifier": "ci-portable",
+                "files": {
+                    str(mc_a.resolve()): {
+                        "sha256": hashlib.sha256(mc_a.read_bytes()).hexdigest(),
+                        "tu_sha256": compute_tu_sha256(mc_a),
+                        "functions": {
+                            "fn_a": {"status": "verified", "param_count": 1, "proven_classes": ["memory_safety"], "regions": [], "member_regions": [], "disjoint_pairs": [], "scalar_preconds": []}
+                        },
+                    },
+                    str(mc_b.resolve()): {
+                        "sha256": hashlib.sha256(mc_b.read_bytes()).hexdigest(),
+                        "tu_sha256": compute_tu_sha256(mc_b),
+                        "functions": {
+                            "fn_b1": {"status": "verified", "param_count": 1, "proven_classes": ["memory_safety"], "regions": [], "member_regions": [], "disjoint_pairs": [], "scalar_preconds": []},
+                            "fn_b2": {"status": "verified", "param_count": 1, "proven_classes": ["memory_safety"], "regions": [], "member_regions": [], "disjoint_pairs": [], "scalar_preconds": []},
+                        },
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        mc_stats = mc_dir / "mc_stats.json"
+        r_mc = subprocess.run(
+            [PGS_CC, f"--pgs-cert={mc_cert}", "--pgs-strict", f"--pgs-stats={mc_stats}", "-O2", "-c", str(mc_a), str(mc_b)],
+            cwd=str(mc_dir),
+            capture_output=True,
+            text=True,
+        )
+        assert r_mc.returncode == 0, f"multi-file -c failed:\n{r_mc.stderr}"
+        mc_data = json.loads(mc_stats.read_text(encoding="utf-8"))
+        assert mc_data["expected_tus"] == 2 and mc_data["reported_tus"] == 2 and mc_data["complete"] is True and mc_data["verified_functions"] == 3, mc_data
+
+        # Invalid --pgs-* argument (before or after --pgs-stats) must overwrite stale stats with complete=False
+        for label_ae, ae_args in (
+            ("stats_before_bad_cert", [f"--pgs-stats={st_dir / 'ae1.json'}", "--pgs-cert=", "-c", str(kern_c)]),
+            ("bad_cert_before_stats", ["--pgs-cert=", f"--pgs-stats={st_dir / 'ae2.json'}", "-c", str(kern_c)]),
+        ):
+            ae_out = st_dir / ("ae1.json" if label_ae.startswith("stats_") else "ae2.json")
+            ae_out.write_text(json.dumps({"verified_functions": 91, "complete": True}) + "\n", encoding="utf-8")
+            r_ae = run([PGS_CC, *ae_args])
+            assert r_ae.returncode != 0, (label_ae, r_ae.stderr)
+            ae_data = json.loads(ae_out.read_text(encoding="utf-8"))
+            assert ae_data["complete"] is False and ae_data["verified_functions"] == 0, (label_ae, ae_data)
+
+        # Multi-file -c -emit-llvm and -S -emit-llvm preserve .bc and .ll outputs and aggregate 2/2 stats
+        for ir_flag, ir_ext in (("-c", ".bc"), ("-S", ".ll")):
+            ir_dir = mc_dir / f"ir_{ir_ext[1:]}"
+            ir_dir.mkdir()
+            ir_stats = ir_dir / "ir_stats.json"
+            r_ir = subprocess.run(
+                [PGS_CC, f"--pgs-cert={mc_cert}", "--pgs-strict", f"--pgs-stats={ir_stats}", "-O2", ir_flag, "-emit-llvm", str(mc_a), str(mc_b)],
+                cwd=str(ir_dir),
+                capture_output=True,
+                text=True,
+            )
+            assert r_ir.returncode == 0, f"multi-file {ir_flag} -emit-llvm failed:\n{r_ir.stderr}"
+            assert (ir_dir / f"a{ir_ext}").exists() and (ir_dir / f"b{ir_ext}").exists(), list(ir_dir.iterdir())
+            ir_data = json.loads(ir_stats.read_text(encoding="utf-8"))
+            assert ir_data["expected_tus"] == 2 and ir_data["reported_tus"] == 2 and ir_data["complete"] is True and ir_data["verified_functions"] == 3, ir_data
+
+        print(f"[PASS] aggregate_stats PICT matrix ({len(st_pict_rows)} cases), malformed JSON, multi-file -c/-emit-llvm, early/link failure, and stale-output checks verified")
 
     print("\nALL PORTABLE CI TESTS PASSED!")
     return 0

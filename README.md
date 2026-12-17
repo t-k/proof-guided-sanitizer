@@ -2,7 +2,7 @@
 
 **Proof-Guided Sanitizer** is a drop-in compiler toolchain (`pgs-cc` / `pgs-cxx`) that replaces `-fsanitize=address,undefined` by coupling **PAL / Pulse / F*** formal proofs with an **LLVM New Pass Manager PassPlugin**.
 
-Unverified C/C++ code and FFI boundaries keep **100% standard ASan + UBSan protection**. Inside formally verified functions, PGS validates all preconditions **once in O(1)** at the entry boundary and eliminates redundant per-access ASan shadow checks and proven UBSan checks before LLVM optimization — unlocking full `-O3` SIMD auto-vectorization and **9x–56x speedups** on verified kernels (and **1.33x end-to-end `libFuzzer` throughput**).
+Unverified C/C++ code and FFI boundaries keep **100% standard ASan + UBSan protection**. Inside formally verified functions, PGS consolidates per-element checks into a **single bulk check at the entry boundary** and eliminates redundant per-access ASan shadow checks and proven UBSan checks before LLVM optimization — unlocking full `-O3` SIMD auto-vectorization and **9.4x–52.7x speedups** on verified kernels (and **1.23x `libFuzzer` / 1.41x `libtf_fuzzer` end-to-end wall-clock throughput**).
 
 ## How It Works
 
@@ -10,42 +10,48 @@ Unverified C/C++ code and FFI boundaries keep **100% standard ASan + UBSan prote
   Unverified C/C++ caller (100% ASan + UBSan)
           │
           ▼
-  Public entry `foo(...)`  ──►  O(1) Boundary Guard (libpgs_rt.a)
+  Public entry `foo(...)`  ──►  Single-Entry Boundary Guard (libpgs_rt.a)
                                  • size_t mul overflow & address wraparound
                                  • NULL & power-of-2 alignment
-                                 • __asan_region_is_poisoned(ptr, bytes)
+                                 • bulk __asan_region_is_poisoned(ptr, bytes) shadow scan
                                  • pairwise disjointness (separation logic)
                                  • struct-member regions (s->buf, s->len)
                                  • scalar _requires(...) preconditions
           │ (pass)
           ▼
   Internal `__pgs_verified_foo(...)`
-   • ASan shadow checks elided
+   • Per-access ASan shadow checks elided
    • Allowlisted proven UBSan checks elided (non-proven checks kept!)
    • Full -O3 NEON / AVX auto-vectorization restored
    • Verified-to-verified calls dispatch directly with zero boundary overhead
 ```
 
+Note: for a fixed contract, the entry guard performs a constant number of checks per call, while `__asan_region_is_poisoned(ptr, bytes)` scans the corresponding ASan shadow range in bulk (linear in `bytes / 8`). Hoisting per-element checks out of inner loops removes sanitizer branches and restores `-O3` SIMD auto-vectorization.
+
 **Fail-Closed by Construction**: If a function has no PAL proof, fails F* verification (`--report_assumes error`), uses `_pal_admit`/`assume`, diverges under `#ifdef C2PULSE`, has untranslatable preconditions, or if any source/header/macro/ABI flag/HMAC signature mismatches at compile time, PGS automatically keeps **full standard ASan + UBSan** (or aborts compilation under `--pgs-strict`).
 
-## Benchmarks (macOS arm64, LLVM 22, `-O3`, median of 7 runs)
+## Benchmarks (macOS arm64, Homebrew `clang` 22.1.8, `-O3`, median of 7 runs)
+
+Reproduced with `make bench-pgs` (`verified_functions=5`, `asan_elided_functions=5`, `reported_tus=1/1`, `complete=true`):
 
 | Workload | Native `-O3` | Standard ASan+UBSan `-O3` | **PGS `-O3`** | **Speedup vs ASan+UBSan** | vs Native |
 |---|---:|---:|---:|---:|---:|
-| `add_one_u16` (65,536 × 2,000) | 4.075 ms | 88.992 ms | **6.864 ms** | **12.96x** | 1.68x |
-| `xor_cipher` (65,536 × 4,000) | 2.024 ms | 139.089 ms | **2.673 ms** | **52.03x** | 1.32x |
-| `weight_map` (65,536 × 2,000, V→V call) | 8.249 ms | 92.993 ms | **8.970 ms** | **10.37x** | 1.09x |
-| `bounded_sum_u16` (65,535 × 4,000) | 7.921 ms | 126.824 ms | **8.361 ms** | **15.17x** | 1.06x |
-| `fuzz_small_256` (256 × 200,000 calls) | 1.862 ms | 35.776 ms | **4.070 ms** | **8.79x** | 2.19x |
+| `add_one_u16` (65,536 × 2,000) | 3.981 ms | 87.648 ms | **6.396 ms** | **13.70x** | 1.61x |
+| `xor_cipher` (65,536 × 4,000) | 2.016 ms | 130.764 ms | **2.482 ms** | **52.68x** | 1.23x |
+| `weight_map` (65,536 × 2,000, V→V call) | 8.122 ms | 87.394 ms | **8.435 ms** | **10.36x** | 1.04x |
+| `bounded_sum_u16` (65,535 × 4,000) | 7.566 ms | 124.713 ms | **8.061 ms** | **15.47x** | 1.07x |
+| `fuzz_small_256` (256 × 200,000 calls) | 1.795 ms | 35.990 ms | **3.831 ms** | **9.40x** | 2.13x |
 
 ### `libFuzzer` & `targeted-fuzzing` (`libtf_fuzzer`) Throughput (`benchmarks/fuzz_target.c`)
 
-| Configuration | Executions | Throughput | Peak RSS | Boundary OOB |
-|---|---:|---:|---:|---|
-| Standard ASan+UBSan + `libFuzzer` | 3,462,640 (3s) | 865,660 exec/s | 525 MB | Caught |
-| **PGS + `libFuzzer`** | **4,609,189 (3s)** | **1,152,297 exec/s (1.33x)** | **441 MB** | **Caught (`region-poisoned`)** |
-| Standard ASan+UBSan + `libtf_fuzzer` (`tf-cc`) | 1,000,001 (1.15s) | 868,713 exec/s | 440 MB | Caught |
-| **PGS + `libtf_fuzzer` (`tf-cc`)** | **1,000,001 (0.72s)** | **1,394,355 exec/s (1.61x)** | **448 MB** | **Caught (`region-poisoned`)** |
+Reproduced with `make bench-fuzz` and `make bench-fuzz-tf` (`-seed=1 -runs=4000000 -max_len=1024`, Homebrew `clang` 22.1.8, `verified_functions=5`, `asan_elided_functions=5`, `complete=true`). Elapsed time and throughput are measured via high-resolution wall clock (`benchmarks/run_fuzz_bench.py`) rather than `libFuzzer`'s integer-second rounding:
+
+| Configuration | Executions | Wall Time | Wall Throughput | Peak RSS | Boundary OOB |
+|---|---:|---:|---:|---:|---|
+| Standard ASan+UBSan + `libFuzzer` | 4,000,000 | 4.26s | 938,038 exec/s | 487 MB | Caught |
+| **PGS + `libFuzzer`** | **4,000,000** | **3.45s** | **1,157,779 exec/s (1.23x)** | **470 MB** | **Caught (`region-poisoned`)** |
+| Standard ASan+UBSan + `libtf_fuzzer` (`tf-cc`) | 4,000,001 | 4.73s | 845,263 exec/s | 458 MB | Caught |
+| **PGS + `libtf_fuzzer` (`tf-cc`)** | **4,000,001** | **3.36s** | **1,189,161 exec/s (1.41x)** | **461 MB** | **Caught (`region-poisoned`)** |
 
 ## Quick Start
 
@@ -116,7 +122,7 @@ Accepts all standard Clang/Clang++ flags (`-O*`, `-std=*`, `-I`, `-D`, `-U`, `-M
 |---|---|---|
 | `--pgs-cert=<path>` | `PGS_CERT` | Proof certificate JSON generated by `pgs-verify` |
 | `--pgs-key-file=<path>` | `PGS_KEY_FILE` | HMAC-SHA256 key file to verify `<cert>.sig` |
-| `--pgs-stats=<path>` | `PGS_STATS` | Write per-TU and aggregated elision statistics JSON |
+| `--pgs-stats=<path>` | `PGS_STATS` | Write aggregated elision audit JSON (`expected_tus`, `reported_tus`, `complete`, per-TU counts); always overwrites prior output and fails under `--pgs-strict` if any TU report is missing or unreadable |
 | `--pgs-strict` | — | Fail compilation on missing/tampered cert, TU hash mismatch, missing ASan, or missing plugin |
 | `--pgs-auto-verify` | — | Run `pgs-verify` automatically on `.c` inputs before compiling |
 | `--pgs-verbose` | — | Print underlying Clang/verifier invocations |
@@ -140,6 +146,9 @@ Compiler flags (`-std=c11`, `--std c11`, `-I`, `-D`, `-U`, `-isystem`, `-include
 ```sh
 # Portable CI suite (no PAL/F* required: builds PassPlugin + runtime + tests)
 make test-ci
+
+# Real PAL + F* end-to-end proof smoke test (representative kernel -> cert -> audit -> OOB check)
+make test-real-proof
 
 # Full formal verification & soundness suite (requires PAL, F*, CBMC, PICT, TLA+)
 make all
