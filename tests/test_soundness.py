@@ -877,6 +877,77 @@ def main() -> int:
 
         print("[PASS] PAL+F* verified with `-- -std=c11`, failed closed on compile_commands.json / -target / -arch / -isysroot / __STRICT_ANSI__")
 
+        # ------------------------------------------------------------------
+        # Real PAL + F* end-to-end test for #include-ed static inline header kernels
+        # ------------------------------------------------------------------
+        hdr_e2e = td_path / "hdr_e2e"
+        hdr_inc = hdr_e2e / "inc"
+        hdr_inc.mkdir(parents=True)
+        (hdr_inc / "pal_hdr_kernels.h").write_text(
+            '#pragma once\n#include <stddef.h>\n#include <stdint.h>\n#include "pal.h"\n'
+            "static inline uint32_t dead_hdr_leaf(uint32_t x) _requires(x < 100U) { return x + 1U; }\n"
+            "static inline uint32_t dead_hdr_caller(uint32_t x) _requires(x < 50U) { return dead_hdr_leaf(x); }\n"
+            "static inline uint32_t hdr_inc_u32(uint32_t x) _requires(x < 1000U) _ensures(return == x + 1U) { return x + 1U; }\n"
+            "static inline uint32_t hdr_inc_twice(uint32_t x) _requires(x < 500U) { return hdr_inc_u32(hdr_inc_u32(x)); }\n"
+            "static inline __attribute__((always_inline)) uint32_t hdr_always_sum(_array const uint32_t *a, size_t n)\n"
+            "    _requires(a._length >= n)\n"
+            "{\n"
+            "    uint32_t s = 0;\n"
+            "    size_t i = 0;\n"
+            "    while (i < n)\n"
+            "        _invariant(i <= n)\n"
+            "    {\n"
+            "        s += a[i];\n"
+            "        i++;\n"
+            "    }\n"
+            "    return s;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        hdr_src = hdr_e2e / "use_hdr.c"
+        hdr_src.write_text(
+            '#include <stdio.h>\n#include <stdlib.h>\n#include "pal_hdr_kernels.h"\n'
+            "__attribute__((noinline))\n"
+            "uint32_t run_hdr(const uint32_t *a, size_t n) {\n"
+            "    return hdr_always_sum(a, n) + hdr_inc_twice(10U);\n"
+            "}\n"
+            "int main(int argc, char **argv) {\n"
+            "    uint32_t *buf = (uint32_t *)malloc(4 * sizeof(uint32_t));\n"
+            "    for (size_t i = 0; i < 4; i++) buf[i] = (uint32_t)(i + 1);\n"
+            "    size_t n = (argc > 1) ? (size_t)atoi(argv[1]) : 4;\n"
+            "    printf(\"%u\\n\", run_hdr(buf, n));\n"
+            "    free(buf);\n"
+            "    return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        hdr_auto_exe = hdr_e2e / "use_hdr_auto"
+        hdr_auto_stats = hdr_e2e / "use_hdr_auto.stats.json"
+        r_hauto = run([
+            PGS_CC,
+            "--pgs-auto-verify",
+            f"--pgs-verify-headers={hdr_inc}",
+            f"--pgs-stats={hdr_auto_stats}",
+            "--pgs-strict",
+            f"-I{hdr_inc}",
+            "-std=c11",
+            "-O3",
+            str(hdr_src),
+            "-o",
+            str(hdr_auto_exe),
+        ])
+        assert r_hauto.returncode == 0, f"pgs-cc --pgs-auto-verify --pgs-verify-headers failed:\n{r_hauto.stderr}"
+        hauto_st = json.loads(hdr_auto_stats.read_text(encoding="utf-8"))
+        assert hauto_st["complete"] is True and hauto_st["verified_functions"] == 3, hauto_st
+        assert hauto_st["asan_elided_functions"] == 3 and hauto_st["internal_direct_calls"] >= 2, hauto_st
+        r_hok = run([str(hdr_auto_exe), "4"])
+        assert r_hok.returncode == 0 and r_hok.stdout.strip() == "22", (r_hok.returncode, r_hok.stdout, r_hok.stderr)
+        r_hoob = run([str(hdr_auto_exe), "5"])
+        assert r_hoob.returncode != 0 and "region-poisoned" in (r_hoob.stderr + r_hoob.stdout), (
+            r_hoob.returncode, r_hoob.stderr
+        )
+        print("[PASS] real PAL+F* header static inline + always_inline + --pgs-auto-verify --pgs-verify-headers verified")
+
     print("\nALL SOUNDNESS & PICT TESTS PASSED!")
     return 0
 

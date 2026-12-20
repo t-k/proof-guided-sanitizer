@@ -172,6 +172,80 @@ def main() -> int:
         )
         print("[PASS] runtime execution: valid OK, boundary OOB (region-poisoned) and overlap caught")
 
+        # 5. Also verify an #include-ed static inline header PAL kernel end-to-end
+        td_path = Path(td)
+        hdr_dir = td_path / "hdr_inc"
+        hdr_dir.mkdir()
+        (hdr_dir / "hdr_kernel.h").write_text(
+            '#pragma once\n'
+            '#include <stddef.h>\n'
+            '#include <stdint.h>\n'
+            '#include "pal.h"\n\n'
+            "static inline uint32_t hdr_sum_u16(_array const uint16_t *src, size_t len)\n"
+            "    _requires(src._length >= len)\n"
+            "{\n"
+            "    uint32_t acc = 0;\n"
+            "    size_t i = 0;\n"
+            "    while (i < len)\n"
+            "        _invariant(i <= len)\n"
+            "    {\n"
+            "        acc += (uint32_t)src[i];\n"
+            "        i++;\n"
+            "    }\n"
+            "    return acc;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        hdr_driver = td_path / "hdr_driver.c"
+        hdr_driver.write_text(
+            '#include <stdio.h>\n'
+            '#include <stdlib.h>\n'
+            '#include <string.h>\n'
+            '#include "hdr_kernel.h"\n\n'
+            "int main(int argc, char **argv) {\n"
+            "    uint16_t *src = (uint16_t *)malloc(8 * sizeof(uint16_t));\n"
+            "    if (!src) return 2;\n"
+            "    for (size_t i = 0; i < 8; i++) src[i] = (uint16_t)(i + 1);\n"
+            "    size_t n = (argc > 1 && strcmp(argv[1], \"oob\") == 0) ? 9 : 8;\n"
+            "    uint32_t s = hdr_sum_u16(src, n);\n"
+            "    free(src);\n"
+            "    return s == 36U ? 0 : 3;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        hdr_cert = td_path / "hdr.cert.json"
+        hdr_stats = td_path / "hdr.stats.json"
+        hdr_bin = td_path / "hdr_smoke"
+        r_hv = run([
+            PGS_VERIFY, "-v",
+            f"--key-file={key_path}",
+            f"--verify-headers={hdr_dir}",
+            f"-I{hdr_dir}",
+            "-o", str(hdr_cert),
+            str(hdr_driver),
+            "--", "-std=c11",
+        ])
+        assert r_hv.returncode == 0, f"header pgs-verify failed:\n{r_hv.stdout}\n{r_hv.stderr}"
+        hdr_f = json.loads(hdr_cert.read_text(encoding="utf-8"))["files"][str(hdr_driver.resolve())]
+        assert hdr_f["functions"]["hdr_sum_u16"]["status"] == "verified", hdr_f["functions"]
+        r_hc = run([
+            PGS_CC,
+            f"--pgs-cert={hdr_cert}",
+            f"--pgs-key-file={key_path}",
+            f"--pgs-stats={hdr_stats}",
+            "--pgs-strict",
+            f"-I{hdr_dir}",
+            "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror",
+            str(hdr_driver), "-o", str(hdr_bin),
+        ])
+        assert r_hc.returncode == 0, f"header pgs-cc failed:\n{r_hc.stdout}\n{r_hc.stderr}"
+        hst = json.loads(hdr_stats.read_text(encoding="utf-8"))
+        assert hst["complete"] is True and hst["verified_functions"] == 1 and hst["asan_elided_functions"] == 1, hst
+        assert run([str(hdr_bin), "ok"]).returncode == 0
+        r_hoob = run([str(hdr_bin), "oob"])
+        assert r_hoob.returncode != 0 and "region-poisoned" in (r_hoob.stderr + r_hoob.stdout), r_hoob.stderr
+        print("[PASS] header static inline PAL kernel verified, elided, and boundary-checked")
+
     print("\nREAL PAL + F* PROOF SMOKE TEST PASSED!")
     return 0
 

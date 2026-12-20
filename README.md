@@ -77,6 +77,9 @@ This builds `build/libPgsPass.dylib` (macOS) or `build/libPgsPass.so` (Linux) an
 # Pass matching compiler flags (e.g. -std=c11, -I, -D, or full $CFLAGS after `--`)
 ./bin/pgs-verify -o build/kernels.cert.json examples/kernels.c -- -std=c11 -O2 -Wall -Werror -Iinclude
 
+# Verify reachable static/static-inline PAL kernels defined in project headers under include/
+./bin/pgs-verify --verify-headers=include -Iinclude -o build/app.cert.json app.c -- -std=c11
+
 # Optional: sign the certificate with HMAC-SHA256 (writes build/kernels.cert.json.sig)
 ./bin/pgs-verify --key-file=pgs.key examples/kernels.c -o build/kernels.cert.json
 ```
@@ -125,12 +128,15 @@ Accepts all standard Clang/Clang++ flags (`-O*`, `-std=*`, `-I`, `-D`, `-U`, `-M
 | `--pgs-stats=<path>` | `PGS_STATS` | Write aggregated elision audit JSON (`expected_tus`, `reported_tus`, `complete`, per-TU counts); always overwrites prior output and fails under `--pgs-strict` if any TU report is missing or unreadable |
 | `--pgs-strict` | — | Fail compilation on missing/tampered cert, TU hash mismatch, missing ASan, or missing plugin |
 | `--pgs-auto-verify` | — | Run `pgs-verify` automatically on `.c` inputs before compiling |
+| `--pgs-verify-headers=<dir>` | — | Forward `--verify-headers=<dir>` to `pgs-verify` during `--pgs-auto-verify` (repeatable; requires `--pgs-auto-verify`) |
 | `--pgs-verbose` | — | Print underlying Clang/verifier invocations |
 
 ### `bin/pgs-verify`
 ```sh
-./bin/pgs-verify [-v] [-o <cert.json>] [--key-file <key>] [--cache-dir <dir>] [--pulse-equiv] [--pulse-equiv-root <dir>] [clang -I/-D/-U/-std=/ABI flags] <files...> [-- <cc-flags...>]
+./bin/pgs-verify [-v] [-o <cert.json>] [--key-file <key>] [--cache-dir <dir>] [--verify-headers <dir>] [--pulse-equiv] [--pulse-equiv-root <dir>] [clang -I/-D/-U/-std=/ABI flags] <files...> [-- <cc-flags...>]
 ```
+
+Use `--verify-headers <dir>` (repeatable) to also verify reachable `static` / `static inline` PAL kernels defined in `#include`-ed headers under `<dir>` (system, `-isystem`, SDK, and `PAL_ROOT` headers are excluded by default; unused header functions are skipped via AST reachability; certificates remain bound to the full preprocessed `.c` translation unit `tu_sha256`).
 
 Compiler flags (`-std=c11`, `--std c11`, `-I`, `-D`, `-U`, `-isystem`, `-include`, `-target`, `-arch`, `-isysroot`, ABI flags, or full `$CFLAGS` after `--`) are forwarded to preprocessing so the certificate's `tu_sha256` matches `pgs-cc`. When a `tu_sha256` mismatch occurs, `pgs-cc` and `PgsPass` emit a diagnostic hint identifying language-standard, preprocessor-flag, ABI-flag, target/SDK, or source/header differences while staying fail-closed.
 

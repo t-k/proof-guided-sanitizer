@@ -355,6 +355,7 @@ def main() -> int:
     pgs_strict = False
     pgs_auto_verify = False
     pgs_verbose = False
+    pgs_verify_headers: List[str] = []
 
     clang_args: List[str] = []
     c_sources: List[str] = []
@@ -392,6 +393,13 @@ def main() -> int:
                     arg_error = err
             else:
                 pgs_stats = val
+        elif a == "--pgs-verify-headers" or a.startswith("--pgs-verify-headers="):
+            val, i, err = _parse_pgs_path_arg("--pgs-verify-headers", raw_args, i)
+            if err:
+                if arg_error is None:
+                    arg_error = err
+            else:
+                pgs_verify_headers.append(val)
         elif a == "--pgs-strict":
             pgs_strict = True
         elif a == "--pgs-auto-verify":
@@ -428,6 +436,9 @@ def main() -> int:
                     other_sources.append(a)
             clang_args.append(a)
         i += 1
+
+    if arg_error is None and pgs_verify_headers and not pgs_auto_verify:
+        arg_error = "pgs-cc error: --pgs-verify-headers requires --pgs-auto-verify (or pass --verify-headers to pgs-verify)"
 
     if arg_error is not None:
         if pgs_stats:
@@ -485,6 +496,7 @@ def main() -> int:
             pgs_strict=pgs_strict,
             pgs_auto_verify=pgs_auto_verify,
             pgs_verbose=pgs_verbose,
+            pgs_verify_headers=pgs_verify_headers,
             clang_args=clang_args,
             c_sources=c_sources,
             cxx_sources=cxx_sources,
@@ -521,6 +533,7 @@ def _run_compile(
     pgs_strict: bool,
     pgs_auto_verify: bool,
     pgs_verbose: bool,
+    pgs_verify_headers: List[str],
     clang_args: List[str],
     c_sources: List[str],
     cxx_sources: List[str],
@@ -594,6 +607,8 @@ def _run_compile(
             ]
             if pgs_key_file:
                 vcmd += ["--key-file", pgs_key_file]
+            for hdir in pgs_verify_headers:
+                vcmd += ["--verify-headers", hdir]
             if pgs_verbose:
                 vcmd.append("-v")
             vcmd += [*c_sources, "--", *pp_flags, *abi_flags, *target_flags]

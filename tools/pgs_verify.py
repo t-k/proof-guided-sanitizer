@@ -19,11 +19,12 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pgs_cli import (  # noqa: E402
     ABI_FLAG_PREFIXES,
+    ALL_VALUE_FLAGS,
     compute_tu_sha256,
     extract_effective_std,
     extract_target_and_sysroot_flags,
@@ -148,6 +149,7 @@ def dump_record_layouts(
     extra_flags: List[str],
     target_flags: Optional[List[str]] = None,
     isysroot: Optional[str] = None,
+    with_c2pulse: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """Use Clang -fdump-record-layouts to get exact sizeof, align, and field offsets for all structs."""
     sdk = isysroot if isysroot is not None else get_macos_sdk()
@@ -164,6 +166,7 @@ def dump_record_layouts(
         "-Xclang",
         "-fdump-record-layouts",
         f"-I{PAL_ROOT}/examples",
+        *(["-DC2PULSE"] if with_c2pulse else []),
         *extra_flags,
         str(src_path),
     ]
@@ -207,6 +210,38 @@ def dump_record_layouts(
                 layouts[sname] = {"sizeof": sz, "align": al, "fields": fields}
         i += 1
     return layouts
+
+
+def _struct_layout_closure_matches(
+    struct_name: str,
+    layouts_a: Dict[str, Dict[str, Any]],
+    layouts_b: Dict[str, Dict[str, Any]],
+    pp_a: Dict[str, str],
+    pp_b: Dict[str, str],
+) -> bool:
+    """
+    Compare Clang record layouts and preprocessed definitions for `struct_name` and all
+    transitively nested `struct <Name>` field types (catching inner-struct changes masked
+    by outer alignment padding).
+    """
+    visited: Set[str] = set()
+    stack: List[str] = [struct_name]
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        la = layouts_a.get(cur)
+        lb = layouts_b.get(cur)
+        if la != lb or pp_a.get(cur) != pp_b.get(cur):
+            return False
+        if isinstance(la, dict):
+            for f_info in la.get("fields", {}).values():
+                ft = f_info.get("type", "")
+                for nested in re.findall(r"\bstruct\s+([A-Za-z_]\w*)\b", ft):
+                    if nested not in visited:
+                        stack.append(nested)
+    return True
 
 
 def parse_pointer_type(
@@ -370,18 +405,155 @@ def normalize_c_tokens(s: str) -> str:
 
 
 def extract_pp_function_bodies(pp_text: str, fn_names: Set[str]) -> Dict[str, str]:
-    """Extract normalized preprocessed body '{...}' for each named function."""
+    """
+    Extract normalized preprocessed body '{...}' for each named top-level function definition.
+    Scans only at brace depth 0 with balanced-parenthesis matching so calls inside control-flow
+    statements (e.g. `if (fn(x)) { ... }` before a forward-declared definition) are never matched.
+    """
     bodies: Dict[str, str] = {}
-    for fn in fn_names:
-        # Match function definition header ending in ')' followed by '{'
-        pat = re.compile(r"\b" + re.escape(fn) + r"\s*\([^;{}]*\)\s*\{")
-        m = pat.search(pp_text)
-        if not m:
+    if not fn_names:
+        return bodies
+    n = len(pp_text)
+    i = 0
+    brace_depth = 0
+    in_str: Optional[str] = None
+    in_line_comment = False
+    in_block_comment = False
+
+    def _skip_ws_and_comments(pos: int) -> int:
+        while pos < n:
+            ch = pp_text[pos]
+            if ch in " \t\r\n":
+                pos += 1
+            elif ch == "/" and pos + 1 < n and pp_text[pos + 1] == "/":
+                pos += 2
+                while pos < n and pp_text[pos] != "\n":
+                    pos += 1
+            elif ch == "/" and pos + 1 < n and pp_text[pos + 1] == "*":
+                pos += 2
+                while pos + 1 < n and not (pp_text[pos] == "*" and pp_text[pos + 1] == "/"):
+                    pos += 1
+                pos = min(n, pos + 2)
+            else:
+                break
+        return pos
+
+    def _match_balanced_parens(pos: int) -> int:
+        """Given pp_text[pos] == '(', return index immediately after matching ')' or -1."""
+        depth = 0
+        p = pos
+        s_ch: Optional[str] = None
+        while p < n:
+            c = pp_text[p]
+            if s_ch is not None:
+                if c == "\\" and p + 1 < n:
+                    p += 2
+                    continue
+                if c == s_ch:
+                    s_ch = None
+                p += 1
+                continue
+            if c in ('"', "'"):
+                s_ch = c
+                p += 1
+                continue
+            if c == "/" and p + 1 < n and pp_text[p + 1] == "/":
+                p += 2
+                while p < n and pp_text[p] != "\n":
+                    p += 1
+                continue
+            if c == "/" and p + 1 < n and pp_text[p + 1] == "*":
+                p += 2
+                while p + 1 < n and not (pp_text[p] == "*" and pp_text[p + 1] == "/"):
+                    p += 1
+                p = min(n, p + 2)
+                continue
+            if c in (";", "{", "}"):
+                return -1
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    return p + 1
+            p += 1
+        return -1
+
+    while i < n:
+        ch = pp_text[i]
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
             continue
-        brace_start = m.end() - 1
-        end_idx = _find_matching_brace(pp_text, brace_start)
-        if end_idx > 0:
-            bodies[fn] = normalize_c_tokens(pp_text[brace_start:end_idx])
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and pp_text[i + 1] == "/":
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and pp_text[i + 1] == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and i + 1 < n and pp_text[i + 1] == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "{":
+            brace_depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
+
+        if brace_depth == 0 and (ch.isalpha() or ch == "_"):
+            start = i
+            i += 1
+            while i < n and (pp_text[i].isalnum() or pp_text[i] == "_"):
+                i += 1
+            ident = pp_text[start:i]
+            if ident in fn_names and ident not in bodies:
+                p = _skip_ws_and_comments(i)
+                if p < n and pp_text[p] == "(":
+                    after_params = _match_balanced_parens(p)
+                    if after_params != -1:
+                        q = _skip_ws_and_comments(after_params)
+                        # Allow optional trailing __attribute__((...)) before '{'
+                        while q < n and pp_text.startswith("__attribute__", q):
+                            q = _skip_ws_and_comments(q + len("__attribute__"))
+                            if q < n and pp_text[q] == "(":
+                                q2 = _match_balanced_parens(q)
+                                if q2 == -1:
+                                    q = -1
+                                    break
+                                q = _skip_ws_and_comments(q2)
+                            else:
+                                q = -1
+                                break
+                        if q != -1 and q < n and pp_text[q] == "{":
+                            end_idx = _find_matching_brace(pp_text, q)
+                            if end_idx > 0:
+                                bodies[ident] = normalize_c_tokens(pp_text[q:end_idx])
+                                i = end_idx
+                                continue
+            continue
+        i += 1
     return bodies
 
 
@@ -615,6 +787,312 @@ def run_clang_ast(
     return json.loads(res.stdout)
 
 
+def _path_is_within(path: Path, parent: Path) -> bool:
+    """Return True if `path` equals `parent` or is inside `parent` (Python 3.8+ compatible)."""
+    return path == parent or parent in path.parents
+
+
+def _extract_isystem_dirs(flags: List[str]) -> List[Path]:
+    """Extract resolved directories from -isystem / -isystem-after flags, skipping other option operands."""
+    dirs: List[Path] = []
+    i = 0
+    n = len(flags)
+    while i < n:
+        a = flags[i]
+        if a in ("-isystem", "-isystem-after") and i + 1 < n:
+            dirs.append(Path(flags[i + 1]).resolve())
+            i += 2
+            continue
+        if a.startswith("-isystem-after") and len(a) > len("-isystem-after"):
+            dirs.append(Path(a[len("-isystem-after") :]).resolve())
+            i += 1
+            continue
+        if a.startswith("-isystem") and len(a) > len("-isystem"):
+            dirs.append(Path(a[len("-isystem") :]).resolve())
+            i += 1
+            continue
+        if a in ALL_VALUE_FLAGS and i + 1 < n:
+            i += 2
+            continue
+        i += 1
+    return dirs
+
+
+def _is_header_in_scope(
+    file_path: Path,
+    verify_header_dirs: List[Path],
+    system_dirs: List[Path],
+) -> bool:
+    """
+    Return True if `file_path` is inside one of `verify_header_dirs` and is not excluded
+    as a system/SDK/PAL header (unless the matched `verify_header_dirs` entry itself is
+    located inside that system directory).
+    """
+    if not verify_header_dirs:
+        return False
+    matched_dirs = [d for d in verify_header_dirs if _path_is_within(file_path, d)]
+    if not matched_dirs:
+        return False
+    for d in matched_dirs:
+        excluded = any(
+            _path_is_within(file_path, s) and not _path_is_within(d, s)
+            for s in system_dirs
+        )
+        if not excluded:
+            return True
+    return False
+
+
+def _resolve_file_str(raw_file: str, cache: Dict[str, str]) -> str:
+    res = cache.get(raw_file)
+    if res is None:
+        res = str(Path(raw_file).resolve())
+        cache[raw_file] = res
+    return res
+
+
+def _annotate_ast_files(
+    ast: Dict[str, Any], default_file: Path
+) -> Dict[int, Dict[str, Optional[str]]]:
+    """
+    Walk Clang's `-ast-dump=json` tree in exact JSON preorder to track Clang's stateful
+    `LastLocFilename` across all nested nodes, `loc`, `range.begin`, `range.end`,
+    `spellingLoc`, and `expansionLoc`. Returns a map keyed by `id(top_level_decl)` with:
+      - `decl_file`: effective resolved file where the declaration is expanded
+      - `begin_exp_file`, `begin_spell_file`, `end_exp_file`, `end_spell_file`
+    """
+    last_file: List[Optional[str]] = [str(default_file.resolve())]
+    resolve_cache: Dict[str, str] = {}
+    info: Dict[int, Dict[str, Optional[str]]] = {}
+    top_ids: Set[int] = {id(d) for d in ast.get("inner", []) if isinstance(d, dict)}
+
+    def _visit_loc(loc_obj: Any) -> Tuple[Optional[str], Optional[str]]:
+        """Process a SourceLocation / PresumedLoc dict in JSON key order -> (exp_file, spell_file)."""
+        if not isinstance(loc_obj, dict):
+            return last_file[0], last_file[0]
+        exp_f: Optional[str] = None
+        spell_f: Optional[str] = None
+        has_sub = False
+        for k, v in loc_obj.items():
+            if k == "file" and isinstance(v, str):
+                last_file[0] = _resolve_file_str(v, resolve_cache)
+            elif k == "expansionLoc" and isinstance(v, dict):
+                has_sub = True
+                exp_f, _ = _visit_loc(v)
+            elif k == "spellingLoc" and isinstance(v, dict):
+                has_sub = True
+                spell_f, _ = _visit_loc(v)
+            elif k == "includedFrom" and isinstance(v, dict):
+                # Clang emits includedFrom without updating LastLocFilename for the parent loc;
+                # do not clobber last_file with the includer.
+                pass
+            elif isinstance(v, (dict, list)):
+                _walk(v)
+        if not has_sub:
+            return last_file[0], last_file[0]
+        return (exp_f if exp_f is not None else last_file[0]), (
+            spell_f if spell_f is not None else last_file[0]
+        )
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            is_top = id(node) in top_ids
+            decl_file: Optional[str] = None
+            b_exp: Optional[str] = None
+            b_spell: Optional[str] = None
+            e_exp: Optional[str] = None
+            e_spell: Optional[str] = None
+            for k, v in node.items():
+                if k == "loc" and isinstance(v, dict):
+                    ef, _sf = _visit_loc(v)
+                    if is_top:
+                        decl_file = ef
+                elif k == "range" and isinstance(v, dict):
+                    for rk, rv in v.items():
+                        if rk == "begin" and isinstance(rv, dict):
+                            be, bs = _visit_loc(rv)
+                            if is_top:
+                                b_exp, b_spell = be, bs
+                        elif rk == "end" and isinstance(rv, dict):
+                            ee, es = _visit_loc(rv)
+                            if is_top:
+                                e_exp, e_spell = ee, es
+                        elif isinstance(rv, (dict, list)):
+                            _walk(rv)
+                elif k == "file" and isinstance(v, str):
+                    last_file[0] = _resolve_file_str(v, resolve_cache)
+                elif isinstance(v, (dict, list)):
+                    _walk(v)
+            if is_top:
+                info[id(node)] = {
+                    "decl_file": decl_file if decl_file is not None else last_file[0],
+                    "begin_exp_file": b_exp,
+                    "begin_spell_file": b_spell,
+                    "end_exp_file": e_exp,
+                    "end_spell_file": e_spell,
+                }
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(ast)
+    return info
+
+
+def _collect_decl_refs(node: Any, fn_out: Set[str], var_out: Set[str]) -> None:
+    if isinstance(node, dict):
+        if node.get("kind") == "DeclRefExpr":
+            ref = node.get("referencedDecl", {})
+            if isinstance(ref, dict):
+                rkind = ref.get("kind")
+                name = ref.get("name")
+                if isinstance(name, str) and name:
+                    if rkind == "FunctionDecl":
+                        fn_out.add(name)
+                    elif rkind == "VarDecl":
+                        var_out.add(name)
+        for v in node.values():
+            _collect_decl_refs(v, fn_out, var_out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_decl_refs(item, fn_out, var_out)
+
+
+def _collect_reachable_functions(
+    ast: Dict[str, Any],
+    real_path: Path,
+    ast_files: Optional[Dict[int, Dict[str, Optional[str]]]] = None,
+) -> Set[str]:
+    """
+    Compute the set of function names reachable from declarations in `real_path`
+    (and any non-static function definitions in the TU) by traversing DeclRefExpr edges
+    across both FunctionDecls and global VarDecl initializers (e.g. function-pointer tables).
+    """
+    if ast_files is None:
+        ast_files = _annotate_ast_files(ast, real_path)
+    fn_to_fns: Dict[str, Set[str]] = {}
+    fn_to_vars: Dict[str, Set[str]] = {}
+    var_to_fns: Dict[str, Set[str]] = {}
+    var_to_vars: Dict[str, Set[str]] = {}
+    root_fns: Set[str] = set()
+    root_vars: Set[str] = set()
+    real_str = str(real_path.resolve())
+
+    for decl in ast.get("inner", []):
+        if not isinstance(decl, dict):
+            continue
+        current_file = ast_files.get(id(decl), {}).get("decl_file") or real_str
+        kind = decl.get("kind")
+        if kind == "FunctionDecl":
+            inner = decl.get("inner", [])
+            has_body = any(c.get("kind") == "CompoundStmt" for c in inner)
+            fn_name = decl.get("name", "")
+            if not has_body or not fn_name:
+                continue
+            frefs: Set[str] = set()
+            vrefs: Set[str] = set()
+            _collect_decl_refs(inner, frefs, vrefs)
+            fn_to_fns.setdefault(fn_name, set()).update(frefs)
+            fn_to_vars.setdefault(fn_name, set()).update(vrefs)
+            if current_file == real_str or decl.get("storageClass") != "static":
+                root_fns.add(fn_name)
+        elif kind == "VarDecl":
+            vname = decl.get("name", "")
+            frefs = set()
+            vrefs = set()
+            _collect_decl_refs(decl.get("inner", []), frefs, vrefs)
+            if vname:
+                var_to_fns.setdefault(vname, set()).update(frefs)
+                var_to_vars.setdefault(vname, set()).update(vrefs)
+            if current_file == real_str or decl.get("storageClass") != "static":
+                if vname:
+                    root_vars.add(vname)
+                root_fns.update(frefs)
+                root_vars.update(vrefs)
+        elif current_file == real_str:
+            frefs = set()
+            vrefs = set()
+            _collect_decl_refs(decl, frefs, vrefs)
+            root_fns.update(frefs)
+            root_vars.update(vrefs)
+
+    reachable_fns: Set[str] = set()
+    visited_vars: Set[str] = set()
+    fn_queue: List[str] = list(root_fns)
+    var_queue: List[str] = list(root_vars)
+    while fn_queue or var_queue:
+        while fn_queue:
+            fn = fn_queue.pop()
+            if fn in reachable_fns:
+                continue
+            reachable_fns.add(fn)
+            for nxt_fn in fn_to_fns.get(fn, ()):
+                if nxt_fn not in reachable_fns:
+                    fn_queue.append(nxt_fn)
+            for nxt_v in fn_to_vars.get(fn, ()):
+                if nxt_v not in visited_vars:
+                    var_queue.append(nxt_v)
+        while var_queue:
+            vn = var_queue.pop()
+            if vn in visited_vars:
+                continue
+            visited_vars.add(vn)
+            for nxt_fn in var_to_fns.get(vn, ()):
+                if nxt_fn not in reachable_fns:
+                    fn_queue.append(nxt_fn)
+            for nxt_v in var_to_vars.get(vn, ()):
+                if nxt_v not in visited_vars:
+                    var_queue.append(nxt_v)
+    return reachable_fns
+
+
+def extract_function_span_text_checked(
+    src_bytes: bytes,
+    func_node: Dict[str, Any],
+    expected_file: str,
+    file_info: Optional[Dict[str, Optional[str]]] = None,
+) -> Optional[str]:
+    """
+    Extract exact raw source span for `func_node` from `src_bytes`, returning None
+    (fail-closed) if macro expansion crosses files or offsets are out of bounds.
+    """
+    if file_info is not None:
+        for k in ("decl_file", "begin_exp_file", "begin_spell_file", "end_exp_file", "end_spell_file"):
+            v = file_info.get(k)
+            if v is not None and v != expected_file:
+                return None
+    rng = func_node.get("range", {})
+    begin = rng.get("begin", {})
+    end = rng.get("end", {})
+    for bound in (begin, end):
+        for sub_key in ("expansionLoc", "spellingLoc"):
+            sub = bound.get(sub_key)
+            if isinstance(sub, dict) and "file" in sub:
+                if str(Path(sub["file"]).resolve()) != expected_file:
+                    return None
+        if "file" in bound and str(Path(bound["file"]).resolve()) != expected_file:
+            return None
+    b_off = begin.get("offset")
+    if b_off is None:
+        b_off = begin.get("expansionLoc", {}).get("offset")
+    e_off = end.get("offset")
+    if e_off is None:
+        e_off = end.get("expansionLoc", {}).get("offset")
+    e_len = end.get("tokLen")
+    if e_len is None:
+        e_len = end.get("expansionLoc", {}).get("tokLen", 1)
+    if (
+        not isinstance(b_off, int)
+        or not isinstance(e_off, int)
+        or not isinstance(e_len, int)
+        or b_off < 0
+        or e_off < b_off
+        or e_off + e_len > len(src_bytes)
+    ):
+        return None
+    return src_bytes[b_off : e_off + e_len].decode("utf-8", errors="replace")
+
+
 def extract_function_span_text(
     src_bytes: bytes, func_node: Dict[str, Any]
 ) -> str:
@@ -649,6 +1127,7 @@ def run_pal_and_fstar(
     default_triple: str = "",
     isysroot: Optional[str] = None,
     default_sdk: Optional[str] = None,
+    defer_cache_writes: Optional[List[Tuple[Path, str]]] = None,
 ) -> Tuple[bool, str]:
     """
     Runs `pal --portable --only-function ...` and `fstar.exe --report_assumes error`
@@ -782,7 +1261,11 @@ def run_pal_and_fstar(
                 msg = (fstar_res.stderr or fstar_res.stdout).strip()
                 return False, f"fstar failed on {fn}: {msg[-500:]}"
 
-    cache_marker.write_text(json.dumps({"ok": True, "funcs": func_names}))
+    cache_payload = json.dumps({"ok": True, "funcs": func_names})
+    if defer_cache_writes is not None:
+        defer_cache_writes.append((cache_marker, cache_payload))
+    else:
+        cache_marker.write_text(cache_payload)
     return True, "verified"
 
 
@@ -874,7 +1357,16 @@ def run_pulse_equiv_check(
     return False, f"pulse_equiv_rejected:{verdict if isinstance(verdict, str) and verdict else f'rc={res.returncode}'}", None
 
 
-_AST_IGNORE_KEYS = {"id", "loc", "range", "previousDecl", "mangledName", "isReferenced", "isUsed"}
+_AST_IGNORE_KEYS = {
+    "id",
+    "loc",
+    "range",
+    "previousDecl",
+    "mangledName",
+    "isReferenced",
+    "isUsed",
+    "referencedMemberDecl",
+}
 
 
 def _canonicalize_ast_node(node: Any) -> Any:
@@ -904,29 +1396,117 @@ def _collect_referenced_enum_consts(node: Any, out: Set[str]) -> None:
             _collect_referenced_enum_consts(item, out)
 
 
+def _is_pal_annotate_attr(node: Any) -> bool:
+    return isinstance(node, dict) and node.get("kind") == "AnnotateAttr"
+
+
+def _is_pal_ghost_stmtexpr(node: Any) -> bool:
+    """Return True if `node` is a PAL `_assert(...)` / `_ghost_stmt(...)` StmtExpr."""
+    if not isinstance(node, dict) or node.get("kind") != "StmtExpr":
+        return False
+    inner = node.get("inner", [])
+    if len(inner) != 1 or not isinstance(inner[0], dict) or inner[0].get("kind") != "CompoundStmt":
+        return False
+    stmts = inner[0].get("inner", [])
+    if len(stmts) != 1 or not isinstance(stmts[0], dict) or stmts[0].get("kind") != "AttributedStmt":
+        return False
+    attr_inner = stmts[0].get("inner", [])
+    attrs = [c for c in attr_inner if isinstance(c, dict) and c.get("kind") == "AnnotateAttr"]
+    rest = [c for c in attr_inner if not (isinstance(c, dict) and c.get("kind") == "AnnotateAttr")]
+    return (
+        bool(attrs)
+        and all(_is_pal_annotate_attr(a) for a in attrs)
+        and len(rest) == 1
+        and isinstance(rest[0], dict)
+        and rest[0].get("kind") == "CompoundStmt"
+        and not rest[0].get("inner")
+    )
+
+
+def _canonicalize_ast_strip_pal(node: Any) -> Any:
+    """
+    Canonicalize a Clang AST node while stripping ONLY PAL-specific annotations/ghost wrappers
+    (`pal-*` AnnotateAttr, PAL-only AttributedStmt wrappers around loops/stmts, and `_assert`/
+    `_ghost_stmt` StmtExprs) so `-DC2PULSE` and non-`C2PULSE` function ASTs can be compared
+    for type, typedef, signedness, ConstantArrayType, linkage, and expression equivalence.
+    """
+    if isinstance(node, dict):
+        kind = node.get("kind")
+        if kind == "AttributedStmt":
+            inner = node.get("inner", [])
+            if isinstance(inner, list) and inner:
+                kept = [c for c in inner if not _is_pal_annotate_attr(c)]
+                if len(kept) == 1 and len(kept) < len(inner):
+                    return _canonicalize_ast_strip_pal(kept[0])
+        out: Dict[str, Any] = {}
+        for k, v in sorted(node.items()):
+            if k in _AST_IGNORE_KEYS or k.endswith("Id"):
+                continue
+            if k == "inner" and isinstance(v, list):
+                filtered = [
+                    _canonicalize_ast_strip_pal(item)
+                    for item in v
+                    if not _is_pal_annotate_attr(item) and not _is_pal_ghost_stmtexpr(item)
+                ]
+                if filtered:
+                    out[k] = filtered
+            else:
+                out[k] = _canonicalize_ast_strip_pal(v)
+        return out
+    if isinstance(node, list):
+        return [
+            _canonicalize_ast_strip_pal(item)
+            for item in node
+            if not _is_pal_annotate_attr(item) and not _is_pal_ghost_stmtexpr(item)
+        ]
+    return node
+
+
+def _collect_all_enum_decls(node: Any, enum_decl_by_const: Dict[str, Any]) -> None:
+    """Recursively index all EnumDecl nodes (including RecordDecl-nested and local enums)."""
+    if isinstance(node, dict):
+        if node.get("kind") == "EnumDecl":
+            canon_enum = _canonicalize_ast_node(node)
+            for child in node.get("inner", []):
+                if isinstance(child, dict) and child.get("kind") == "EnumConstantDecl" and child.get("name"):
+                    cname = child["name"]
+                    # Keep a list of canonical decls if the same enumerator name appears in multiple scopes
+                    enum_decl_by_const.setdefault(cname, []).append(canon_enum)
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                _collect_all_enum_decls(v, enum_decl_by_const)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                _collect_all_enum_decls(item, enum_decl_by_const)
+
+
 def _collect_ast_func_decls_and_enums(
-    ast: Dict[str, Any], real_path: Path
+    ast: Dict[str, Any],
+    real_path: Path,
+    in_scope_fn: Optional[Callable[[str], bool]] = None,
+    ast_files: Optional[Dict[int, Dict[str, Optional[str]]]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
-    Collect canonicalized FunctionDecl ASTs in `real_path` and a map from each EnumConstantDecl
-    name to its enclosing canonicalized EnumDecl AST (capturing implicit values and sibling order).
+    Collect canonicalized FunctionDecl ASTs in `real_path` (and any in-scope verified
+    headers when `in_scope_fn` is provided) plus a map from each EnumConstantDecl name
+    to its enclosing canonicalized EnumDecl AST(s) across the entire TU (including nested
+    RecordDecl and local enums).
     """
+    if ast_files is None:
+        ast_files = _annotate_ast_files(ast, real_path)
     fn_asts: Dict[str, Any] = {}
     enum_decl_by_const: Dict[str, Any] = {}
-    current_file = str(real_path)
+    _collect_all_enum_decls(ast, enum_decl_by_const)
+    real_str = str(real_path.resolve())
     for decl in ast.get("inner", []):
-        loc = decl.get("loc", {})
-        if "file" in loc:
-            current_file = str(Path(loc["file"]).resolve())
-        elif "expansionLoc" in loc and "file" in loc["expansionLoc"]:
-            current_file = str(Path(loc["expansionLoc"]["file"]).resolve())
+        if not isinstance(decl, dict):
+            continue
+        current_file = ast_files.get(id(decl), {}).get("decl_file") or real_str
         kind = decl.get("kind")
-        if kind == "EnumDecl":
-            canon_enum = _canonicalize_ast_node(decl)
-            for child in decl.get("inner", []):
-                if child.get("kind") == "EnumConstantDecl" and child.get("name"):
-                    enum_decl_by_const[child["name"]] = canon_enum
-        elif kind == "FunctionDecl" and current_file == str(real_path):
+        if kind == "FunctionDecl" and (
+            in_scope_fn(current_file) if in_scope_fn is not None else current_file == real_str
+        ):
             inner = decl.get("inner", [])
             fn_name = decl.get("name", "")
             if fn_name and not fn_name.startswith("__") and any(c.get("kind") == "CompoundStmt" for c in inner):
@@ -941,7 +1521,8 @@ def _enum_closure_matches(
 ) -> bool:
     """
     Compare the transitive closure of enclosing EnumDecls referenced by `fn_ast`,
-    catching implicit enum value shifts and cross-enum constant initializers.
+    catching implicit enum value shifts, RecordDecl-nested enums, and cross-enum initializers.
+    Fails closed if a referenced enumerator cannot be resolved in either map.
     """
     pending: Set[str] = set()
     _collect_referenced_enum_consts(fn_ast, pending)
@@ -953,12 +1534,11 @@ def _enum_closure_matches(
         visited.add(cname)
         v_decl = verify_enums.get(cname)
         d_decl = default_enums.get(cname)
-        if v_decl != d_decl:
+        if v_decl is None or d_decl is None or v_decl != d_decl:
             return False
-        if v_decl is not None:
-            nested: Set[str] = set()
-            _collect_referenced_enum_consts(v_decl, nested)
-            pending.update(nested - visited)
+        nested: Set[str] = set()
+        _collect_referenced_enum_consts(v_decl, nested)
+        pending.update(nested - visited)
     return True
 
 
@@ -974,9 +1554,11 @@ def verify_file(
     abi_flags: Optional[List[str]] = None,
     target_flags: Optional[List[str]] = None,
     isysroot: Optional[str] = None,
+    verify_headers: Optional[List[Path]] = None,
 ) -> Dict[str, Any]:
     real_path = src_path.resolve()
     src_bytes = real_path.read_bytes()
+    file_bytes_cache: Dict[str, bytes] = {str(real_path): src_bytes}
     src_sha = sha256_file(real_path)
     t_flags = list(target_flags or [])
     default_triple = get_target_triple([])
@@ -991,14 +1573,38 @@ def verify_file(
         rec_pp_flags = list(pp_flags)
         rec_abi_flags = list(abi_flags)
     tool_fp = get_tool_fingerprint()
+    verify_header_dirs = [p.resolve() for p in (verify_headers or [])]
+    system_dirs: List[Path] = _extract_isystem_dirs(extra_flags)
+    if effective_sdk:
+        system_dirs.append(Path(effective_sdk).resolve())
+    if PAL_ROOT:
+        system_dirs.append(Path(PAL_ROOT).resolve())
+    for std_sys in ("/usr/include", "/usr/local/include"):
+        if Path(std_sys).exists():
+            system_dirs.append(Path(std_sys).resolve())
 
-    # Preprocess WITHOUT C2PULSE (exact compiled TU) first
+    def _is_in_scope_file(file_str: str) -> bool:
+        if file_str == str(real_path):
+            return True
+        if not verify_header_dirs:
+            return False
+        return _is_header_in_scope(Path(file_str), verify_header_dirs, system_dirs)
+
+    # Preprocess & AST-dump WITHOUT C2PULSE (exact compiled TU) first
     pp_build_bytes = preprocess_tu_bytes(
         real_path, extra_flags, with_c2pulse=False, target_flags=t_flags, isysroot=isysroot
     )
     tu_sha = compute_tu_sha256(target_triple, rec_abi_flags, pp_build_bytes)
     pp_build = strip_linemarkers_for_analysis(pp_build_bytes.decode("utf-8", errors="replace"))
     pp_build_structs = extract_pp_struct_defs(pp_build)
+    build_ast = run_clang_ast(
+        real_path, extra_flags, with_c2pulse=False, target_flags=t_flags, isysroot=isysroot
+    )
+    build_ast_files = _annotate_ast_files(build_ast, real_path)
+    build_fn_asts, build_enum_asts = _collect_ast_func_decls_and_enums(
+        build_ast, real_path, in_scope_fn=_is_in_scope_file, ast_files=build_ast_files
+    )
+    build_fn_asts_nopal = {k: _canonicalize_ast_strip_pal(v) for k, v in build_fn_asts.items()}
 
     # Preprocess & AST-dump WITH -DC2PULSE. If a TU calls #ifndef C2PULSE helpers and fails to
     # parse under -DC2PULSE while parsing cleanly without -DC2PULSE, fail-closed with an
@@ -1011,10 +1617,6 @@ def verify_file(
             real_path, extra_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
         )
     except RuntimeError:
-        # Confirm the TU is valid C without -DC2PULSE; if not, propagate the real syntax error.
-        run_clang_ast(
-            real_path, extra_flags, with_c2pulse=False, target_flags=t_flags, isysroot=isysroot
-        )
         if verbose:
             print(
                 f"  [UNVERIFIED-TU] {real_path}: -DC2PULSE AST parse failed "
@@ -1031,6 +1633,7 @@ def verify_file(
             "functions": {},
         }
 
+    ast_files = _annotate_ast_files(ast, real_path)
     pp_verify_sha = hashlib.sha256(pp_verify_bytes).hexdigest()
     pal_cache_tu_key = f"{tu_sha}:{pp_verify_sha}"
     pp_verify = strip_pal_from_preprocessed(
@@ -1048,7 +1651,11 @@ def verify_file(
     pp_pal_default_structs: Dict[str, str] = {}
     pal_default_fn_asts: Dict[str, Any] = {}
     pal_default_enum_asts: Dict[str, Any] = {}
-    verify_fn_asts, verify_enum_asts = _collect_ast_func_decls_and_enums(ast, real_path)
+    verify_fn_asts, verify_enum_asts = _collect_ast_func_decls_and_enums(
+        ast, real_path, in_scope_fn=_is_in_scope_file, ast_files=ast_files
+    )
+    verify_fn_asts_nopal = {k: _canonicalize_ast_strip_pal(v) for k, v in verify_fn_asts.items()}
+    pal_default_record_layouts: Dict[str, Dict[str, Any]] = {}
     if has_explicit_std:
         pal_default_flags = strip_std_flags(extra_flags)
         try:
@@ -1062,29 +1669,34 @@ def verify_file(
             pal_default_ast = run_clang_ast(
                 real_path, pal_default_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
             )
+            pal_default_ast_files = _annotate_ast_files(pal_default_ast, real_path)
             pal_default_fn_asts, pal_default_enum_asts = _collect_ast_func_decls_and_enums(
-                pal_default_ast, real_path
+                pal_default_ast, real_path, in_scope_fn=_is_in_scope_file, ast_files=pal_default_ast_files
+            )
+            pal_default_record_layouts = dump_record_layouts(
+                real_path, pal_default_flags, target_flags=t_flags, isysroot=isysroot, with_c2pulse=True
             )
         except RuntimeError:
             pal_default_failed = True
 
     record_layouts = dump_record_layouts(
-        real_path, extra_flags, target_flags=t_flags, isysroot=isysroot
+        real_path, extra_flags, target_flags=t_flags, isysroot=isysroot, with_c2pulse=False
+    )
+    verify_record_layouts = dump_record_layouts(
+        real_path, extra_flags, target_flags=t_flags, isysroot=isysroot, with_c2pulse=True
     )
 
-    # Collect all defined function names and check for separate forward declarations with AnnotateAttr
+    reachable_fn_names: Set[str] = (
+        _collect_reachable_functions(ast, real_path, ast_files=ast_files) if verify_header_dirs else set()
+    )
+
+    # Collect all defined function names across the entire TU (to reject unverified in-TU callees)
+    # and check for separate forward declarations with AnnotateAttr in scope.
+    all_defined_fn_names: Set[str] = set()
     defined_names: Set[str] = set()
     fwd_annotated_names: Set[str] = set()
-    current_file = str(real_path)
     for decl in ast.get("inner", []):
-        loc = decl.get("loc", {})
-        if "file" in loc:
-            current_file = str(Path(loc["file"]).resolve())
-        elif "expansionLoc" in loc and "file" in loc["expansionLoc"]:
-            current_file = str(Path(loc["expansionLoc"]["file"]).resolve())
-        if decl.get("kind") != "FunctionDecl":
-            continue
-        if current_file != str(real_path):
+        if not isinstance(decl, dict) or decl.get("kind") != "FunctionDecl":
             continue
         inner = decl.get("inner", [])
         fn_name = decl.get("name", "")
@@ -1092,7 +1704,13 @@ def verify_file(
             continue
         has_body = any(c.get("kind") == "CompoundStmt" for c in inner)
         if has_body:
-            defined_names.add(fn_name)
+            all_defined_fn_names.add(fn_name)
+        current_file = ast_files.get(id(decl), {}).get("decl_file") or str(real_path)
+        if not _is_in_scope_file(current_file):
+            continue
+        if has_body:
+            if current_file == str(real_path) or fn_name in reachable_fn_names:
+                defined_names.add(fn_name)
         else:
             if any(c.get("kind") == "AnnotateAttr" for c in inner):
                 fwd_annotated_names.add(fn_name)
@@ -1105,22 +1723,19 @@ def verify_file(
         else {}
     )
 
-    # First pass: analyze every FunctionDecl defined in this file
+    # First pass: analyze every FunctionDecl defined in this file (and in-scope reachable headers)
     candidates: Dict[str, Dict[str, Any]] = {}
     results: Dict[str, Dict[str, Any]] = {}
     needs_pulse_equiv: Set[str] = set()
 
-    current_file = str(real_path)
     for decl in ast.get("inner", []):
-        loc = decl.get("loc", {})
-        if "file" in loc:
-            current_file = str(Path(loc["file"]).resolve())
-        elif "expansionLoc" in loc and "file" in loc["expansionLoc"]:
-            current_file = str(Path(loc["expansionLoc"]["file"]).resolve())
-        if decl.get("kind") != "FunctionDecl":
+        if not isinstance(decl, dict) or decl.get("kind") != "FunctionDecl":
             continue
-        if current_file != str(real_path):
+        decl_finfo = ast_files.get(id(decl))
+        current_file = (decl_finfo.get("decl_file") if decl_finfo else None) or str(real_path)
+        if not _is_in_scope_file(current_file):
             continue
+        is_header_fn = current_file != str(real_path)
         # Only definitions (must have a CompoundStmt body)
         inner = decl.get("inner", [])
         has_body = any(c.get("kind") == "CompoundStmt" for c in inner)
@@ -1130,15 +1745,50 @@ def verify_file(
         fn_name = decl.get("name", "")
         if not fn_name or fn_name.startswith("__"):
             continue
-
-        fn_text = extract_function_span_text(src_bytes, decl)
-        sig_text = strip_c_comments(extract_signature_text(fn_text))
-        body_text = strip_c_comments(fn_text)
+        if is_header_fn and fn_name not in reachable_fn_names:
+            continue
 
         def mark_unverified(reason: str) -> None:
             results[fn_name] = {"status": "unverified", "reason": reason}
             if verbose:
                 print(f"  [UNVERIFIED] {fn_name}: {reason}", file=sys.stderr)
+
+        if current_file not in file_bytes_cache:
+            try:
+                file_bytes_cache[current_file] = Path(current_file).read_bytes()
+            except OSError:
+                if not is_header_fn or any(c.get("kind") == "AnnotateAttr" for c in inner):
+                    mark_unverified("header_source_unreadable")
+                continue
+
+        cur_bytes = file_bytes_cache[current_file]
+        if is_header_fn:
+            fn_text_opt = extract_function_span_text_checked(
+                cur_bytes, decl, current_file, file_info=decl_finfo
+            )
+            if fn_text_opt is None:
+                if any(c.get("kind") == "AnnotateAttr" for c in inner):
+                    mark_unverified("macro_generated_or_span_unavailable")
+                continue
+            fn_text = fn_text_opt
+        else:
+            fn_text = extract_function_span_text(cur_bytes, decl)
+
+        sig_text = strip_c_comments(extract_signature_text(fn_text))
+        body_text = strip_c_comments(fn_text)
+
+        has_pal_ann_early = bool(
+            re.search(
+                r"\b(_requires|_ensures|_array|_arrayptr|_invariant|_pure|_total|_out|_nullable)\b",
+                fn_text,
+            )
+        )
+        if is_header_fn and not has_pal_ann_early:
+            # Skip ordinary non-PAL static inline helpers in headers without polluting results.
+            continue
+        if is_header_fn and decl.get("storageClass") != "static":
+            mark_unverified("non_static_header_function")
+            continue
 
         if decl.get("variadic", False):
             mark_unverified("variadic_function")
@@ -1154,10 +1804,29 @@ def verify_file(
             or fn_name not in pp_verify_bodies
             or pp_build_bodies[fn_name] != pp_verify_bodies[fn_name]
         )
-        if c2p_div or body_mismatch:
+        enum_mismatch = (
+            fn_name in verify_fn_asts
+            and not _enum_closure_matches(verify_fn_asts[fn_name], verify_enum_asts, build_enum_asts)
+        )
+        ast_mismatch = (
+            fn_name not in build_fn_asts_nopal
+            or fn_name not in verify_fn_asts_nopal
+            or build_fn_asts_nopal[fn_name] != verify_fn_asts_nopal[fn_name]
+        )
+        if c2p_div or body_mismatch or enum_mismatch or ast_mismatch:
             if not use_pulse_equiv:
                 mark_unverified(
-                    "c2pulse_preprocessor_divergence" if c2p_div else "c2pulse_preprocessed_body_mismatch"
+                    "c2pulse_preprocessor_divergence"
+                    if c2p_div
+                    else (
+                        "c2pulse_enum_divergence"
+                        if enum_mismatch and not body_mismatch
+                        else (
+                            "c2pulse_ast_divergence"
+                            if ast_mismatch and not body_mismatch
+                            else "c2pulse_preprocessed_body_mismatch"
+                        )
+                    )
                 )
                 continue
             needs_pulse_equiv.add(fn_name)
@@ -1246,10 +1915,14 @@ def verify_file(
             if ptr_info is not None:
                 is_const, elem_size, elem_align, struct_name = ptr_info
                 if struct_name is not None:
-                    if pp_build_structs.get(struct_name) != pp_verify_structs.get(struct_name):
+                    if not _struct_layout_closure_matches(
+                        struct_name, record_layouts, verify_record_layouts, pp_build_structs, pp_verify_structs
+                    ):
                         param_err = f"c2pulse_struct_layout_divergence:{struct_name}"
                         break
-                    if has_explicit_std and pp_verify_structs.get(struct_name) != pp_pal_default_structs.get(struct_name):
+                    if has_explicit_std and not _struct_layout_closure_matches(
+                        struct_name, verify_record_layouts, pal_default_record_layouts, pp_verify_structs, pp_pal_default_structs
+                    ):
                         param_err = f"std_struct_layout_divergence:{struct_name}"
                         break
                 p_entry["is_write"] = (not is_const) or p_is_mutable
@@ -1546,8 +2219,10 @@ def verify_file(
     # and verify each candidate with PAL + F*.
     # If a candidate calls a non-candidate external function, PAL will emit an assume,
     # which run_pal_and_fstar explicitly rejects (fail-closed!).
+    deferred_cache_writes: List[Tuple[Path, str]] = []
     for fn_name, meta in candidates.items():
         closure: Set[str] = set()
+        unverified_callees: Set[str] = set()
         stack = [fn_name]
         while stack:
             cur = stack.pop()
@@ -1556,8 +2231,20 @@ def verify_file(
             closure.add(cur)
             if cur in candidates:
                 for callee in candidates[cur]["direct_callees"]:
-                    if callee in candidates and callee not in closure:
-                        stack.append(callee)
+                    if callee in candidates:
+                        if callee not in closure:
+                            stack.append(callee)
+                    elif callee in all_defined_fn_names:
+                        unverified_callees.add(callee)
+
+        # Fail-closed if a caller transitively calls any in-TU non-candidate / rejected /
+        # out-of-scope callee (prevents bypassing #ifdef C2PULSE, -std=, or scope checks).
+        if unverified_callees:
+            reason = f"calls_unverified_callee:{','.join(sorted(unverified_callees))}"
+            results[fn_name] = {"status": "unverified", "reason": reason}
+            if verbose:
+                print(f"  [UNVERIFIED] {fn_name}: {reason}", file=sys.stderr)
+            continue
 
         # Fail-closed if a caller transitively calls any C2PULSE-divergent callee (prevents
         # bypassing PulseEquiv rejection or extra alignment preconditions via internal direct calls).
@@ -1587,6 +2274,7 @@ def verify_file(
             default_triple=default_triple,
             isysroot=isysroot,
             default_sdk=default_sdk,
+            defer_cache_writes=deferred_cache_writes,
         )
         if not ok:
             results[fn_name] = {"status": "unverified", "reason": detail}
@@ -1667,7 +2355,36 @@ def verify_file(
                 file=sys.stderr,
             )
 
-    return {
+    # Re-verify BOTH build and -DC2PULSE preprocessed snapshots after all PAL/F* checks to
+    # detect mid-verification TOCTOU, and only commit cache markers after both hashes match.
+    if any(isinstance(v, dict) and v.get("status") == "verified" for v in results.values()):
+        try:
+            post_build_bytes = preprocess_tu_bytes(
+                real_path, extra_flags, with_c2pulse=False, target_flags=t_flags, isysroot=isysroot
+            )
+            post_tu_sha = compute_tu_sha256(target_triple, rec_abi_flags, post_build_bytes)
+            post_verify_bytes = preprocess_tu_bytes(
+                real_path, extra_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
+            )
+            post_verify_sha = hashlib.sha256(post_verify_bytes).hexdigest()
+        except RuntimeError:
+            post_tu_sha = ""
+            post_verify_sha = ""
+        if post_tu_sha != tu_sha or post_verify_sha != pp_verify_sha:
+            for k, v in list(results.items()):
+                if isinstance(v, dict) and v.get("status") == "verified":
+                    results[k] = {"status": "unverified", "reason": "tu_toctou_drift"}
+            if verbose:
+                print(
+                    f"  [UNVERIFIED-TU] {real_path}: TU changed during verification (TOCTOU drift)",
+                    file=sys.stderr,
+                )
+        else:
+            for cm_path, cm_payload in deferred_cache_writes:
+                cm_path.parent.mkdir(parents=True, exist_ok=True)
+                cm_path.write_text(cm_payload)
+
+    file_entry: Dict[str, Any] = {
         "sha256": src_sha,
         "tu_sha256": tu_sha,
         "target_triple": target_triple,
@@ -1677,6 +2394,9 @@ def verify_file(
         "tool_fingerprint": tool_fp,
         "functions": results,
     }
+    if verify_header_dirs:
+        file_entry["verify_headers"] = [str(d) for d in verify_header_dirs]
+    return file_entry
 
 
 def main() -> int:
@@ -1706,6 +2426,16 @@ def main() -> int:
         default=PULSE_EQUIV_ROOT,
         help="Path to pulse-equiv checkout (default: $PULSE_EQUIV_ROOT or ~/work/pulse-equiv)",
     )
+    ap.add_argument(
+        "--verify-headers",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help=(
+            "Also verify reachable static/static-inline PAL kernels defined in headers "
+            "under DIR (repeatable; system/-isystem/SDK/PAL headers are excluded by default)"
+        ),
+    )
     ap.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
 
     try:
@@ -1722,6 +2452,15 @@ def main() -> int:
 
     if not files:
         ap.error("at least one C source file is required")
+
+    verify_header_dirs: List[Path] = []
+    for raw_dir in args.verify_headers:
+        if not raw_dir or not raw_dir.strip():
+            ap.error("--verify-headers requires a non-empty directory path")
+        hp = Path(raw_dir).resolve()
+        if not hp.exists() or not hp.is_dir():
+            ap.error(f"--verify-headers path is not an existing directory: {raw_dir}")
+        verify_header_dirs.append(hp)
 
     extra_flags: List[str] = [*pp_flags, *abi_flags]
 
@@ -1757,6 +2496,7 @@ def main() -> int:
             abi_flags=abi_flags,
             target_flags=target_flags,
             isysroot=isysroot,
+            verify_headers=verify_header_dirs,
         )
 
     out_path = Path(args.out)

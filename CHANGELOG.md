@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-21
+
+### Added
+- **Opt-in verification of `#include`-ed header `static inline` PAL kernels (`--verify-headers` / `--pgs-verify-headers`)**:
+  - Added repeatable `--verify-headers <dir>` (`--verify-headers=<dir>`) to `pgs-verify` to certify reachable `static` / `static inline` PAL kernels defined in project headers under `<dir>`, keeping certificates bound to each `.c` translation unit's preprocessed `tu_sha256` (`schema_version: 3` backward-compatible).
+  - System, `-isystem`, `-isystem-after`, SDK, and `PAL_ROOT` headers are excluded by default; unused header functions (including unreachable `dead_caller -> dead_leaf` chains) are skipped via Clang AST reachability across both function calls and global `VarDecl` initializers; ordinary non-PAL `static inline` helpers are skipped without polluting certificate output.
+  - Added repeatable `--pgs-verify-headers=<dir>` to `pgs-cc` / `pgs-cxx` (forwarding to `pgs-verify` under `--pgs-auto-verify` and failing explicitly if used without `--pgs-auto-verify` or with empty/missing operands).
+  - Added PICT 2-way combinatorial matrix (`models/pgs_verify_headers.pict`, `models/pgs_verify_headers.seed.tsv`, 27 rows / 12 required cases) and real PAL+F* header kernel end-to-end tests in `tests/test_ci_portable.py`, `tests/test_soundness.py`, and `tests/test_real_proof_ci.py`.
+
+### Fixed
+- **ASan elision for `always_inline` verified functions & preservation when `memory_safety` is unproven (`pass/PgsPass.cpp`)**:
+  - Demoted `Attribute::AlwaysInline` to `Attribute::InlineHint` on `memory_safety`-verified clones/wrappers (and on ASan-instrumented functions in modules with elided functions) so LLVM's `AlwaysInliner` cannot force-inline a verified body into an unverified `sanitize_address` caller (re-inserting ASan) or force-inline an ASan-instrumented callee into an ASan-elided caller (dropping ASan).
+  - Gated `emitBoundaryWrapper`'s `SanitizeAddress` removal and Phase 2 verified-to-verified direct-call rewriting on matching `memory_safety` elision status.
+- **Soundness hardening in `pgs-verify` for header & `#ifdef C2PULSE` analysis**:
+  - Tracked Clang JSON AST `LastLocFilename` in full preorder across all source locations, nested nodes, `spellingLoc`, and `expansionLoc` to prevent cross-file span misattribution on macro-expanded declarations.
+  - Replaced regex-based preprocessed body matching with brace-depth-0 balanced-parenthesis scanning so control-flow calls (e.g., `if (kernel(x)) { ... }`) before a forward-declared definition can never mask body divergence.
+  - Added PAL-stripped canonical AST comparison between build (no `-DC2PULSE`) and verify (`-DC2PULSE`) compilations, recursive `EnumDecl` indexing (including `RecordDecl`-nested enums with fail-closed unresolved checks), transitive nested-struct layout closure comparison via `-fdump-record-layouts`, fail-closed rejection of callers invoking unverified in-TU callees, and post-verification TOCTOU re-hashing of both build and `-DC2PULSE` snapshots before committing cache markers.
+
 ## [0.5.0] - 2026-12-17
 
 ### Changed

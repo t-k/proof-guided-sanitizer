@@ -1349,6 +1349,345 @@ def main() -> int:
 
         print(f"[PASS] aggregate_stats PICT matrix ({len(st_pict_rows)} cases), malformed JSON, multi-file -c/-emit-llvm, early/link failure, and stale-output checks verified")
 
+        # ------------------------------------------------------------------
+        # Header static inline PAL kernel verification & AlwaysInline elision
+        # ------------------------------------------------------------------
+        sys.path.insert(0, str(REPO / "tools"))
+        import pgs_verify as pv
+
+        hdr_base = td_path / "hdr_test"
+        hdr_a = hdr_base / "inc_a"
+        hdr_b = hdr_base / "inc_b"
+        hdr_other = hdr_base / "other"
+        hdr_sys = hdr_base / "sys_inc"
+        for d in (hdr_a, hdr_b, hdr_other, hdr_sys):
+            d.mkdir(parents=True)
+
+        # CLI validation: --verify-headers / --pgs-verify-headers reject empty/missing/non-dir
+        for bad_vargs in (
+            [PGS_VERIFY, "-o", str(hdr_base / "c.json"), "--verify-headers=", str(kern_c)],
+            [PGS_VERIFY, "-o", str(hdr_base / "c.json"), "--verify-headers", str(hdr_base / "does_not_exist"), str(kern_c)],
+            [PGS_VERIFY, "-o", str(hdr_base / "c.json"), "--verify-headers", str(kern_c), str(kern_c)],
+        ):
+            r_bad = run(bad_vargs)
+            assert r_bad.returncode != 0, f"expected error for {bad_vargs}"
+
+        for bad_cargs in (
+            [PGS_CC, "--pgs-verify-headers=", "-c", str(kern_c)],
+            [PGS_CC, "--pgs-verify-headers", "-c", str(kern_c)],
+            [PGS_CC, f"--pgs-verify-headers={hdr_a}", "-c", str(kern_c)],
+        ):
+            r_badc = run(bad_cargs)
+            assert r_badc.returncode != 0, f"expected error for {bad_cargs}"
+
+        # Unit check: _extract_isystem_dirs skips operands of other value flags & handles -isystem-after<dir>
+        isys_parsed = pv._extract_isystem_dirs([
+            "-I", "-isystem", str(hdr_a),
+            "-Xpreprocessor", "-isystem", "-Xpreprocessor", str(hdr_other),
+            f"-isystem-after{hdr_sys}",
+        ])
+        assert hdr_sys.resolve() in isys_parsed, isys_parsed
+        assert hdr_a.resolve() not in isys_parsed, isys_parsed
+        assert hdr_other.resolve() not in isys_parsed, isys_parsed
+
+        # Unit check: _is_header_in_scope excludes -isystem/SDK/PAL_ROOT unless explicitly targeted
+        f_a = (hdr_a / "k.h").resolve()
+        f_sys = (hdr_sys / "s.h").resolve()
+        assert pv._is_header_in_scope(f_a, [hdr_a.resolve()], [hdr_sys.resolve()]) is True
+        assert pv._is_header_in_scope(f_a, [hdr_other.resolve()], [hdr_sys.resolve()]) is False
+        assert pv._is_header_in_scope(f_sys, [hdr_base.resolve()], [hdr_sys.resolve()]) is False
+        assert pv._is_header_in_scope(f_sys, [hdr_sys.resolve()], [hdr_sys.resolve()]) is True
+
+        # Unit check: extract_function_span_text_checked fails closed on cross-file macro expansion
+        fake_node = {
+            "range": {
+                "begin": {"offset": 0, "spellingLoc": {"file": str(f_sys)}},
+                "end": {"offset": 5, "tokLen": 1},
+            }
+        }
+        assert pv.extract_function_span_text_checked(b"int f(){}", fake_node, str(f_a)) is None
+
+        # PICT 2-way matrix for header static inline verification (27 rows / 12 required cases)
+        hdr_pict_path = REPO / "build" / "pict" / "pgs_verify_headers.tsv"
+        hdr_seed_path = REPO / "models" / "pgs_verify_headers.seed.tsv"
+        hdr_tsv_src = hdr_pict_path if hdr_pict_path.exists() else hdr_seed_path
+        hdr_tsv_lines = [ln.split("\t") for ln in hdr_tsv_src.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        hdr_keys = hdr_tsv_lines[0]
+        hdr_pict_rows = [dict(zip(hdr_keys, vals)) for vals in hdr_tsv_lines[1:]]
+        assert len(hdr_pict_rows) >= 12, len(hdr_pict_rows)
+
+        # Build a portable test fixture with minimal PAL stub macros (no PAL/F* toolchain needed)
+        (hdr_base / "pal_stub.h").write_text(
+            "#pragma once\n"
+            "#ifdef C2PULSE\n"
+            "#define _requires(x) __attribute__((annotate(\"pal-requires:\" #x)))\n"
+            "#define _array\n"
+            "#else\n"
+            "#define _requires(x)\n"
+            "#define _array\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (hdr_b / "leaf_b.h").write_text(
+            '#pragma once\n#include <stdint.h>\n#include "pal_stub.h"\n'
+            "static inline uint32_t hdr_leaf_b(uint32_t x) _requires(x < 100U) { return x + 1U; }\n"
+            "static inline uint32_t hdr_dead_leaf(uint32_t x) _requires(x < 100U) { return x + 2U; }\n"
+            "static inline uint32_t hdr_dead_caller(uint32_t x) _requires(x < 50U) { return hdr_dead_leaf(x); }\n",
+            encoding="utf-8",
+        )
+        (hdr_a / "kern_a.h").write_text(
+            '#pragma once\n#include <stddef.h>\n#include <stdint.h>\n#include "pal_stub.h"\n#include "leaf_b.h"\n'
+            "#ifdef C2PULSE\n#define C2P_FWD_DELTA 1U\nenum HdrC2PEnum { HDR_C2P_K = 1 };\ntypedef uint8_t hdr_elem_t;\nstruct HdrNestedEnumHolder { enum { HDR_NESTED_K = 1 } tag; };\nstruct HdrInner { uint8_t v; };\n"
+            "#else\n#define C2P_FWD_DELTA 9U\nenum HdrC2PEnum { HDR_C2P_K = 9 };\ntypedef uint64_t hdr_elem_t;\nstruct HdrNestedEnumHolder { enum { HDR_NESTED_K = 99 } tag; };\nstruct HdrInner { uint64_t v; };\n#endif\n"
+            "struct HdrOuter { struct HdrInner inner; uint32_t *buf; size_t len; };\n"
+            "static inline uint32_t hdr_fwd_c2p(uint32_t x);\n"
+            "static inline uint32_t hdr_if_before_def(uint32_t x) { if (hdr_fwd_c2p(x)) { return 1U; } return 0U; }\n"
+            "static inline uint32_t hdr_fwd_c2p(uint32_t x) _requires(x < 50U) { return x + C2P_FWD_DELTA; }\n"
+            "static inline uint32_t hdr_enum_c2p(uint32_t x) _requires(x < 50U) { return x + (uint32_t)HDR_C2P_K; }\n"
+            "static inline uint32_t hdr_nested_enum_c2p(uint32_t x) _requires(x < 50U) { return x + (uint32_t)HDR_NESTED_K; }\n"
+            "static inline uint32_t hdr_typedef_c2p(_array const hdr_elem_t *a, size_t n) _requires(a._length >= n) { return n > 0 ? (uint32_t)a[0] : 0U; }\n"
+            "static inline uint32_t hdr_nested_struct_c2p(const struct HdrOuter *o) _requires(o->buf._length >= o->len) { return (uint32_t)o->len; }\n"
+            "static inline uint32_t hdr_via_table(uint32_t x) _requires(x < 50U) { return x + 5U; }\n"
+            "typedef uint32_t (*hdr_u32_fn)(uint32_t);\n"
+            "static const hdr_u32_fn hdr_fn_table[1] = { hdr_via_table };\n"
+            "static inline uint32_t hdr_used_sum(_array const uint32_t *a, size_t n) _requires(a._length >= n) {\n"
+            "    uint32_t s = 0; for (size_t i = 0; i < n; i++) s += a[i]; return s;\n"
+            "}\n"
+            "static inline __attribute__((always_inline)) uint32_t hdr_always_sum(_array const uint32_t *a, size_t n) _requires(a._length >= n) {\n"
+            "    uint32_t s = 0; for (size_t i = 0; i < n; i++) s += a[i]; return s;\n"
+            "}\n"
+            "static inline uint32_t hdr_trans_caller(uint32_t x) _requires(x < 50U) { return hdr_leaf_b(x); }\n"
+            "static inline uint32_t hdr_no_pal(uint32_t x) { return x * 3U; }\n"
+            "static inline uint32_t hdr_c2p_div(uint32_t x) _requires(x < 50U) {\n"
+            "#ifdef C2PULSE\n    return x + 1U;\n#else\n    return x + 2U;\n#endif\n}\n"
+            "inline uint32_t hdr_non_static(uint32_t x) _requires(x < 50U) { return x + 1U; }\n",
+            encoding="utf-8",
+        )
+        (hdr_sys / "sys_hdr.h").write_text(
+            '#pragma once\n#include <stdint.h>\n#include "pal_stub.h"\n'
+            "static inline uint32_t sys_hdr_fn(uint32_t x) _requires(x < 100U) { return x + 7U; }\n",
+            encoding="utf-8",
+        )
+        hdr_main_c = hdr_base / "hdr_main.c"
+        hdr_main_c.write_text(
+            '#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include "kern_a.h"\n#include "sys_hdr.h"\n'
+            "extern inline uint32_t hdr_non_static(uint32_t x);\n"
+            "__attribute__((noinline))\n"
+            "uint32_t call_hdr_kernels(const uint32_t *a, size_t n) {\n"
+            "    hdr_elem_t tmp_e[1] = {0};\n"
+            "    struct HdrOuter tmp_o = { {0}, (uint32_t *)a, 0 };\n"
+            "    return hdr_used_sum(a, n) + hdr_always_sum(a, n) + hdr_trans_caller(4U) + hdr_no_pal(2U) + hdr_c2p_div(1U) + hdr_non_static(1U) + sys_hdr_fn(1U) + hdr_if_before_def(1U) + hdr_enum_c2p(1U) + hdr_nested_enum_c2p(1U) + hdr_typedef_c2p(tmp_e, 1) + hdr_nested_struct_c2p(&tmp_o) + hdr_fn_table[0](1U);\n"
+            "}\n"
+            "int main(int argc, char **argv) {\n"
+            "    uint32_t *buf = (uint32_t *)malloc(4 * sizeof(uint32_t));\n"
+            "    for (size_t i = 0; i < 4; i++) buf[i] = (uint32_t)(i + 1);\n"
+            "    size_t n = (argc > 1) ? (size_t)atoi(argv[1]) : 4;\n"
+            "    uint32_t r = call_hdr_kernels(buf, n);\n"
+            "    free(buf);\n"
+            "    return r == 0 ? 1 : 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        # Verify PICT rows for AST reachability & header scope classification (mocking run_pal_and_fstar)
+        orig_pal = pv.run_pal_and_fstar
+        try:
+            pv.run_pal_and_fstar = lambda *a, **kw: (True, "mock_verified")
+            ast_cache_dir = hdr_base / "cache"
+            for row in hdr_pict_rows:
+                hopt = row["HeaderOpt"]
+                fkind = row["FuncKind"]
+                pstate = row["PalState"]
+                cstd = row["CompileStd"]
+                vdirs = (
+                    []
+                    if hopt == "None"
+                    else [hdr_a]
+                    if hopt == "MatchingDir"
+                    else [hdr_other]
+                    if hopt == "OtherDir"
+                    else [hdr_a, hdr_b]
+                )
+                cflags = [f"-I{hdr_base}", f"-I{hdr_a}", f"-I{hdr_b}", "-isystem", str(hdr_sys)]
+                if cstd == "StdC11":
+                    cflags.append("-std=c11")
+                res = pv.verify_file(
+                    hdr_main_c,
+                    cflags,
+                    ast_cache_dir,
+                    verbose=False,
+                    use_cache=False,
+                    verify_headers=vdirs,
+                )
+                fns = res["functions"]
+                # Unused dead_caller -> dead_leaf must NEVER be included in any mode
+                assert "hdr_dead_caller" not in fns and "hdr_dead_leaf" not in fns, (row, fns)
+                # Plain non-PAL helper & PAL-annotated -isystem header must NEVER pollute results
+                assert "hdr_no_pal" not in fns and "sys_hdr_fn" not in fns, (row, fns)
+                if hopt in ("None", "OtherDir"):
+                    assert "hdr_used_sum" not in fns and "hdr_always_sum" not in fns and "hdr_leaf_b" not in fns, (row, fns)
+                elif hopt == "MatchingDir":
+                    assert fns["hdr_used_sum"]["status"] == "verified", (row, fns["hdr_used_sum"])
+                    assert fns["hdr_always_sum"]["status"] == "verified", (row, fns["hdr_always_sum"])
+                    assert fns["hdr_via_table"]["status"] == "verified", (row, fns["hdr_via_table"])
+                    assert fns["hdr_c2p_div"]["status"] == "unverified" and fns["hdr_c2p_div"]["reason"] in (
+                        "c2pulse_preprocessor_divergence",
+                        "c2pulse_preprocessed_body_mismatch",
+                    ), (row, fns["hdr_c2p_div"])
+                    assert fns["hdr_fwd_c2p"]["status"] == "unverified" and fns["hdr_fwd_c2p"]["reason"] == "c2pulse_preprocessed_body_mismatch", (
+                        row,
+                        fns["hdr_fwd_c2p"],
+                    )
+                    assert fns["hdr_enum_c2p"]["status"] == "unverified" and fns["hdr_enum_c2p"]["reason"] == "c2pulse_enum_divergence", (
+                        row,
+                        fns["hdr_enum_c2p"],
+                    )
+                    assert fns["hdr_nested_enum_c2p"]["status"] == "unverified" and fns["hdr_nested_enum_c2p"]["reason"] == "c2pulse_enum_divergence", (
+                        row,
+                        fns["hdr_nested_enum_c2p"],
+                    )
+                    assert fns["hdr_typedef_c2p"]["status"] == "unverified" and fns["hdr_typedef_c2p"]["reason"] == "c2pulse_ast_divergence", (
+                        row,
+                        fns["hdr_typedef_c2p"],
+                    )
+                    assert fns["hdr_nested_struct_c2p"]["status"] == "unverified" and fns["hdr_nested_struct_c2p"]["reason"] in (
+                        "c2pulse_struct_layout_divergence:HdrOuter",
+                        "c2pulse_ast_divergence",
+                    ), (
+                        row,
+                        fns["hdr_nested_struct_c2p"],
+                    )
+                    assert fns["hdr_non_static"]["status"] == "unverified" and fns["hdr_non_static"]["reason"] == "non_static_header_function", (
+                        row,
+                        fns["hdr_non_static"],
+                    )
+                    # hdr_leaf_b is in hdr_b (not in MatchingDir=[hdr_a]), so hdr_trans_caller MUST fail-closed
+                    assert "hdr_leaf_b" not in fns, (row, fns)
+                    assert fns["hdr_trans_caller"]["status"] == "unverified" and "calls_unverified_callee:hdr_leaf_b" in fns["hdr_trans_caller"]["reason"], (
+                        row,
+                        fns["hdr_trans_caller"],
+                    )
+                elif hopt == "MultiDir":
+                    assert fns["hdr_used_sum"]["status"] == "verified", (row, fns["hdr_used_sum"])
+                    assert fns["hdr_always_sum"]["status"] == "verified", (row, fns["hdr_always_sum"])
+                    assert fns["hdr_leaf_b"]["status"] == "verified", (row, fns["hdr_leaf_b"])
+                    assert fns["hdr_trans_caller"]["status"] == "verified", (row, fns["hdr_trans_caller"])
+                    assert fns["hdr_via_table"]["status"] == "verified", (row, fns["hdr_via_table"])
+
+                # Explicitly assert the PICT row's (FuncKind, PalState) expectation
+                if fkind == "SystemHeaderInline":
+                    assert "sys_hdr_fn" not in fns, (row, fns)
+                elif fkind == "StaticInlineUnused":
+                    assert "hdr_dead_caller" not in fns and "hdr_dead_leaf" not in fns, (row, fns)
+                elif fkind == "NonStaticInline" and hopt in ("MatchingDir", "MultiDir") and pstate == "ValidPal":
+                    assert fns["hdr_non_static"]["status"] == "unverified", (row, fns["hdr_non_static"])
+                elif pstate == "NoPal":
+                    assert "hdr_no_pal" not in fns, (row, fns)
+                elif pstate == "C2PulseDivergence" and hopt in ("MatchingDir", "MultiDir"):
+                    assert fns["hdr_c2p_div"]["status"] == "unverified", (row, fns["hdr_c2p_div"])
+                elif fkind == "StaticInlineAlwaysInline" and hopt in ("MatchingDir", "MultiDir") and pstate == "ValidPal":
+                    assert fns["hdr_always_sum"]["status"] == "verified", (row, fns["hdr_always_sum"])
+        finally:
+            pv.run_pal_and_fstar = orig_pal
+
+        # Verify PgsPass AlwaysInline demotion: both hdr_used_sum and hdr_always_sum must have
+        # zero __asan_report_load4 in optimized -O3 IR and catch boundary OOB at runtime!
+        hdr_cflags = [f"-I{hdr_base}", f"-I{hdr_a}", f"-I{hdr_b}", "-isystem", str(hdr_sys), "-std=c11"]
+        hdr_tu_sha = compute_tu_sha256(hdr_main_c, pp_flags=hdr_cflags)
+        hdr_cert_path = hdr_base / "hdr.cert.json"
+        sum_cert = {
+            "status": "verified",
+            "param_count": 2,
+            "proven_classes": ["memory_safety", "arithmetic_ub", "bounds_ub", "null_alignment_ub", "pointer_overflow_ub"],
+            "regions": [{
+                "ptr_param": 0, "param_name": "a", "len_kind": "param", "len_param": 1,
+                "elem_size": 4, "align": 4, "is_write": False, "allow_null_when_empty": True,
+            }],
+            "member_regions": [],
+            "disjoint_pairs": [],
+            "scalar_preconds": [],
+        }
+        hdr_cert_path.write_text(
+            json.dumps({
+                "schema_version": 3,
+                "verifier": "ci-portable",
+                "files": {
+                    str(hdr_main_c.resolve()): {
+                        "sha256": hashlib.sha256(hdr_main_c.read_bytes()).hexdigest(),
+                        "tu_sha256": hdr_tu_sha,
+                        "functions": {
+                            "hdr_used_sum": sum_cert,
+                            "hdr_always_sum": sum_cert,
+                        },
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        hdr_ll = hdr_base / "hdr_main.ll"
+        hdr_stats = hdr_base / "hdr_stats.json"
+        r_hdr_ir = run([
+            PGS_CC, f"--pgs-cert={hdr_cert_path}", f"--pgs-stats={hdr_stats}", "--pgs-strict",
+            *hdr_cflags, "-O3", "-S", "-emit-llvm", str(hdr_main_c), "-o", str(hdr_ll),
+        ])
+        assert r_hdr_ir.returncode == 0, f"hdr -S -emit-llvm failed:\n{r_hdr_ir.stderr}"
+        hdr_st = json.loads(hdr_stats.read_text(encoding="utf-8"))
+        assert hdr_st["complete"] is True and hdr_st["verified_functions"] == 2 and hdr_st["asan_elided_functions"] == 2, hdr_st
+        hdr_ir_text = hdr_ll.read_text(encoding="utf-8")
+        assert "__asan_report_load4" not in hdr_ir_text, (
+            "expected AlwaysInline demotion to prevent ASan re-instrumentation in hdr_always_sum"
+        )
+        hdr_exe = hdr_base / "hdr_app"
+        r_hdr_exe = run([
+            PGS_CC, f"--pgs-cert={hdr_cert_path}", "--pgs-strict",
+            *hdr_cflags, "-O3", str(hdr_main_c), "-o", str(hdr_exe),
+        ])
+        assert r_hdr_exe.returncode == 0, f"hdr exe build failed:\n{r_hdr_exe.stderr}"
+        r_hdr_ok = run([str(hdr_exe), "4"])
+        assert r_hdr_ok.returncode == 0, r_hdr_ok.stderr
+        r_hdr_oob = run([str(hdr_exe), "5"])
+        assert r_hdr_oob.returncode != 0 and "region-poisoned" in (r_hdr_oob.stderr + r_hdr_oob.stdout), (
+            r_hdr_oob.returncode, r_hdr_oob.stderr
+        )
+
+        # Regression (Helium F3): always_inline certified WITHOUT memory_safety must retain ASan
+        no_ms_cert = hdr_base / "hdr_no_ms.cert.json"
+        no_ms_cert.write_text(
+            json.dumps({
+                "schema_version": 3,
+                "verifier": "ci-portable",
+                "files": {
+                    str(hdr_main_c.resolve()): {
+                        "sha256": hashlib.sha256(hdr_main_c.read_bytes()).hexdigest(),
+                        "tu_sha256": hdr_tu_sha,
+                        "functions": {
+                            "hdr_always_sum": {
+                                "status": "verified",
+                                "param_count": 2,
+                                "proven_classes": ["arithmetic_ub"],
+                                "regions": [],
+                                "member_regions": [],
+                                "disjoint_pairs": [],
+                                "scalar_preconds": [],
+                            }
+                        },
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        no_ms_exe = hdr_base / "hdr_no_ms_app"
+        r_noms = run([
+            PGS_CC, f"--pgs-cert={no_ms_cert}", "--pgs-strict",
+            *hdr_cflags, "-O3", str(hdr_main_c), "-o", str(no_ms_exe),
+        ])
+        assert r_noms.returncode == 0, f"no-ms build failed:\n{r_noms.stderr}"
+        r_noms_oob = run([str(no_ms_exe), "5"])
+        assert r_noms_oob.returncode != 0 and "AddressSanitizer" in (r_noms_oob.stderr + r_noms_oob.stdout), (
+            f"expected ASan to catch OOB when memory_safety is not proven: {r_noms_oob.returncode}\n{r_noms_oob.stderr}"
+        )
+        print(f"[PASS] header static inline PAL PICT matrix ({len(hdr_pict_rows)} cases), CLI validation, AlwaysInline ASan elision, and non-memory_safety ASan preservation verified")
+
     print("\nALL PORTABLE CI TESTS PASSED!")
     return 0
 

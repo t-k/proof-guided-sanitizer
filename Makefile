@@ -60,6 +60,8 @@ pict:
 	pict-check models/pgs_verify_flags.pict models/pgs_verify_flags.seed.tsv build/pict/pgs_verify_flags.tsv
 	pict models/pgs_stats_agg.pict /e:models/pgs_stats_agg.seed.tsv > build/pict/pgs_stats_agg.tsv
 	pict-check models/pgs_stats_agg.pict models/pgs_stats_agg.seed.tsv build/pict/pgs_stats_agg.tsv
+	pict models/pgs_verify_headers.pict /e:models/pgs_verify_headers.seed.tsv > build/pict/pgs_verify_headers.tsv
+	pict-check models/pgs_verify_headers.pict models/pgs_verify_headers.seed.tsv build/pict/pgs_verify_headers.tsv
 
 cbmc-rt:
 	PATH=/usr/bin:$$PATH cbmc -DPGS_NO_ASAN_LINK -Iruntime tests/cbmc_rt_harness.c runtime/pgs_rt.c \

@@ -884,8 +884,14 @@ bool emitBoundaryWrapper(Function &WrapperF,
     WrapperF.setLinkage(SavedLinkage);
     WrapperF.setVisibility(SavedVis);
     WrapperF.setCallingConv(SavedCC);
-    WrapperF.removeFnAttr(Attribute::SanitizeAddress);
-    WrapperF.removeFnAttr(Attribute::SanitizeHWAddress);
+    if (Cert.ProvenClasses.contains("memory_safety")) {
+        WrapperF.removeFnAttr(Attribute::SanitizeAddress);
+        WrapperF.removeFnAttr(Attribute::SanitizeHWAddress);
+        if (WrapperF.hasFnAttribute(Attribute::AlwaysInline)) {
+            WrapperF.removeFnAttr(Attribute::AlwaysInline);
+            WrapperF.addFnAttr(Attribute::InlineHint);
+        }
+    }
 
     BasicBlock *EntryBB = BasicBlock::Create(Ctx, "pgs.entry", &WrapperF);
     IRBuilder<> Builder(EntryBB);
@@ -1282,6 +1288,7 @@ public:
         }
 
         // Phase 1: Clone verified functions and strip proven checks inside clones.
+        bool AnyAsanElided = false;
         for (auto &[F, FC] : Worklist) {
             ValueToValueMapTy VMap;
             Function *VerifiedF = CloneFunction(F, VMap);
@@ -1291,6 +1298,11 @@ public:
             if (FC->ProvenClasses.contains("memory_safety")) {
                 VerifiedF->removeFnAttr(Attribute::SanitizeAddress);
                 VerifiedF->removeFnAttr(Attribute::SanitizeHWAddress);
+                if (VerifiedF->hasFnAttribute(Attribute::AlwaysInline)) {
+                    VerifiedF->removeFnAttr(Attribute::AlwaysInline);
+                    VerifiedF->addFnAttr(Attribute::InlineHint);
+                }
+                AnyAsanElided = true;
                 Stats.AsanElidedFunctions++;
             }
 
@@ -1301,8 +1313,26 @@ public:
             Stats.VerifiedFunctions++;
         }
 
-        // Phase 2: Rewrite verified-to-verified direct calls to internal entries.
+        // If any function in this module elides ASan, demote AlwaysInline -> InlineHint on
+        // functions that retain SanitizeAddress so LLVM's AlwaysInliner cannot force-inline an
+        // ASan-instrumented callee into an ASan-elided caller (which would drop the callee's ASan).
+        if (AnyAsanElided) {
+            for (Function &F : M) {
+                if (!F.isDeclaration() && F.hasFnAttribute(Attribute::SanitizeAddress) &&
+                    F.hasFnAttribute(Attribute::AlwaysInline)) {
+                    F.removeFnAttr(Attribute::AlwaysInline);
+                    F.addFnAttr(Attribute::InlineHint);
+                }
+            }
+        }
+
+        // Phase 2: Rewrite verified-to-verified direct calls to internal entries
+        // (only when caller and callee have matching memory_safety ASan-elision status).
+        DenseMap<Function *, const FuncCert *> CertMap;
+        for (auto &[F, FC] : Worklist)
+            CertMap[F] = FC;
         for (auto &[OrigF, VerifiedF] : VerifiedMap) {
+            bool CallerElidesAsan = CertMap[OrigF]->ProvenClasses.contains("memory_safety");
             for (BasicBlock &BB : *VerifiedF) {
                 for (Instruction &I : BB) {
                     auto *CB = dyn_cast<CallBase>(&I);
@@ -1313,8 +1343,11 @@ public:
                         continue;
                     auto It = VerifiedMap.find(Callee);
                     if (It != VerifiedMap.end()) {
-                        CB->setCalledFunction(It->second);
-                        Stats.InternalDirectCalls++;
+                        bool CalleeElidesAsan = CertMap[Callee]->ProvenClasses.contains("memory_safety");
+                        if (CallerElidesAsan == CalleeElidesAsan) {
+                            CB->setCalledFunction(It->second);
+                            Stats.InternalDirectCalls++;
+                        }
                     }
                 }
             }
@@ -1351,7 +1384,7 @@ llvmGetPassPluginInfo() {
     return {
         LLVM_PLUGIN_API_VERSION,
         "ProofGuidedSanitizer",
-        "0.5.0",
+        "0.6.0",
         [](PassBuilder &PB) {
             PB.registerPipelineStartEPCallback(
                 [](ModulePassManager &MPM, OptimizationLevel Level) {

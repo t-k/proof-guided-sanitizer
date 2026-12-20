@@ -335,9 +335,9 @@ def split_clang_flags(
     return pp_flags, dep_flags, abi_flags, compile_no_dep
 
 
-_VERIFY_VALUE_OPTS = ("-o", "--out", "--cache-dir", "--key-file", "--pulse-equiv-root")
+_VERIFY_VALUE_OPTS = ("-o", "--out", "--cache-dir", "--key-file", "--pulse-equiv-root", "--verify-headers")
 _VERIFY_BOOL_OPTS = ("-v", "--verbose", "--pulse-equiv", "-h", "--help")
-_VERIFY_LONG_VALUE_OPTS = ("--out", "--cache-dir", "--key-file", "--pulse-equiv-root")
+_VERIFY_LONG_VALUE_OPTS = ("--out", "--cache-dir", "--key-file", "--pulse-equiv-root", "--verify-headers")
 _VERIFY_LONG_BOOL_OPTS = ("--verbose", "--pulse-equiv", "--help")
 _VERIFY_ALL_LONG_OPTS = (*_VERIFY_LONG_VALUE_OPTS, *_VERIFY_LONG_BOOL_OPTS)
 

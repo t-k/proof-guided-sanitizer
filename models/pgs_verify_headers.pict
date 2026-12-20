@@ -1,0 +1,8 @@
+# PGS header static inline PAL kernel verification & PgsPass elision PICT model
+HeaderOpt: None, MatchingDir, OtherDir, MultiDir
+FuncKind: StaticInlineUsed, StaticInlineTransitive, StaticInlineUnused, StaticInlineAlwaysInline, NonStaticInline, SystemHeaderInline
+PalState: ValidPal, NoPal, C2PulseDivergence
+CompileStd: Default, StdC11
+
+# System headers do not carry PAL annotations in this model
+IF [FuncKind] = "SystemHeaderInline" THEN [PalState] = "NoPal";
