@@ -14,16 +14,20 @@
 /* Weakly referenced so non-ASan unit tests can link pgs_validate_* directly. */
 extern void *__asan_region_is_poisoned(void *beg, size_t size)
     __attribute__((weak));
+extern void __sanitizer_print_stack_trace(void)
+    __attribute__((weak));
 #endif
 
 pgs_status_t pgs_validate_range_math(uintptr_t addr,
                                      size_t count,
                                      size_t elem_size,
                                      size_t align,
-                                     int allow_null_when_empty,
+                                     int allow_null_policy,
                                      size_t *out_byte_len) {
     if (elem_size == 0 || align == 0 || (align & (align - 1)) != 0 ||
-        out_byte_len == NULL) {
+        out_byte_len == NULL ||
+        allow_null_policy < PGS_NULL_FORBIDDEN ||
+        allow_null_policy > PGS_NULL_ALWAYS) {
         return PGS_ERR_INVALID_META;
     }
 
@@ -32,10 +36,15 @@ pgs_status_t pgs_validate_range_math(uintptr_t addr,
         return PGS_ERR_SIZE_OVERFLOW;
     }
 
+    if (addr == 0 && allow_null_policy == PGS_NULL_ALWAYS) {
+        *out_byte_len = 0;
+        return PGS_OK;
+    }
+
     *out_byte_len = byte_len;
 
     if (byte_len == 0) {
-        if (addr == 0 && !allow_null_when_empty) {
+        if (addr == 0 && allow_null_policy == PGS_NULL_FORBIDDEN) {
             return PGS_ERR_NULL_POINTER;
         }
         return PGS_OK;
@@ -164,7 +173,13 @@ static const char *pgs_status_name(pgs_status_t st) {
 
 static void __attribute__((noreturn)) pgs_abort_now(void) {
     fflush(stderr);
-    _exit(1);
+#ifndef PGS_NO_ASAN_LINK
+    if (__sanitizer_print_stack_trace != NULL) {
+        __sanitizer_print_stack_trace();
+        fflush(stderr);
+    }
+#endif
+    abort();
 }
 
 void __pgs_check_region(const void *ptr,

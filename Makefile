@@ -48,7 +48,19 @@ build-pgs: build/libpgs_rt.a $(PASS_PLUGIN)
 
 tla:
 	mkdir -p build/tla
-	JAVA_TOOL_OPTIONS=-Xmx512m tla2tools -workers 1 -metadir build/tla models/PgsPipeline.tla
+	JAVA_TOOL_OPTIONS=-Xmx512m tla2tools -workers 1 -metadir build/tla -config models/PgsPipeline.cfg models/PgsPipeline.tla
+	@for neg in models/PgsPipeline_neg_*.cfg; do \
+		echo "=== Negative TLC: $$neg ==="; \
+		log="build/tla/$$(basename "$$neg" .cfg).log"; \
+		if JAVA_TOOL_OPTIONS=-Xmx512m tla2tools -workers 1 -metadir build/tla -config "$$neg" models/PgsPipeline.tla >"$$log" 2>&1; then \
+			echo "ERROR: negative TLA+ variant $$neg unexpectedly passed!"; exit 1; \
+		fi; \
+		if ! grep -Eq "Invariant .+ is violated\." "$$log"; then \
+			echo "ERROR: negative TLA+ variant $$neg failed without an invariant violation (check $$log):"; \
+			cat "$$log"; exit 1; \
+		fi; \
+		echo "[PASS] $$neg violated invariant as expected"; \
+	done
 
 pict:
 	mkdir -p build/pict
@@ -62,6 +74,10 @@ pict:
 	pict-check models/pgs_stats_agg.pict models/pgs_stats_agg.seed.tsv build/pict/pgs_stats_agg.tsv
 	pict models/pgs_verify_headers.pict /e:models/pgs_verify_headers.seed.tsv > build/pict/pgs_verify_headers.tsv
 	pict-check models/pgs_verify_headers.pict models/pgs_verify_headers.seed.tsv build/pict/pgs_verify_headers.tsv
+	pict models/pgs_pal_annotations.pict /e:models/pgs_pal_annotations.seed.tsv > build/pict/pgs_pal_annotations.tsv
+	pict-check models/pgs_pal_annotations.pict models/pgs_pal_annotations.seed.tsv build/pict/pgs_pal_annotations.tsv
+	pict models/pgs_strict_matrix.pict /e:models/pgs_strict_matrix.seed.tsv > build/pict/pgs_strict_matrix.tsv
+	pict-check models/pgs_strict_matrix.pict models/pgs_strict_matrix.seed.tsv build/pict/pgs_strict_matrix.tsv
 
 cbmc-rt:
 	PATH=/usr/bin:$$PATH cbmc -DPGS_NO_ASAN_LINK -Iruntime tests/cbmc_rt_harness.c runtime/pgs_rt.c \
@@ -148,7 +164,7 @@ equiv-rt:
 
 mutation-rt:
 	mkdir -p build
-	tmtc --source-only --lines runtime/pgs_rt.c:1-94 \
+	tmtc --source-only --lines runtime/pgs_rt.c:1-155 \
 		--build-cmd 'mkdir -p build && $(LLVM_CLANG) $(SYSROOT_FLAG) -std=c11 -O2 -DPGS_NO_ASAN_LINK -Iruntime tests/test_rt_math.c runtime/pgs_rt.c -o build/trial_rt' \
 		--test-cmd './build/trial_rt' --jobs 4 runtime/pgs_rt.c
 

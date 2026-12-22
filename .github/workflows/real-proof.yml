@@ -2,8 +2,19 @@ name: Real Proof (PAL + F*)
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+  pull_request:
+    paths:
+      - 'Makefile'
+      - 'tools/**'
+      - 'pass/**'
+      - 'runtime/**'
+      - 'examples/**'
+      - 'tests/test_real_proof_ci.py'
+      - '.github/workflows/real-proof.yml'
   schedule:
     - cron: '0 3 * * 1'
   workflow_dispatch:

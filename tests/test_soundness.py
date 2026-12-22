@@ -611,14 +611,21 @@ def main() -> int:
             encoding="utf-8",
         )
         import hashlib
+        sys.path.insert(0, str(REPO / "tools"))
+        from pgs_cli import compute_tu_sha256
         f_sha = hashlib.sha256(float_c.read_bytes()).hexdigest()
+        triple = run([PGS_CC, "-dumpmachine"]).stdout.strip()
+        pp_f = subprocess.run([PGS_CC, "-E", str(float_c.resolve())], capture_output=True)
+        assert pp_f.returncode == 0, pp_f.stderr
+        f_tu_sha = compute_tu_sha256(triple, [], pp_f.stdout)
         float_cert = td_path / "float.cert.json"
         float_cert.write_text(json.dumps({
-            "schema_version": 1,
+            "schema_version": 4,
             "verifier": "test",
             "files": {
                 str(float_c.resolve()): {
                     "sha256": f_sha,
+                    "tu_sha256": f_tu_sha,
                     "functions": {
                         "float_to_int": {
                             "status": "verified",
@@ -638,6 +645,7 @@ def main() -> int:
             PGS_CC,
             f"--pgs-cert={float_cert}",
             f"--pgs-stats={float_stats}",
+            "--pgs-strict",
             "-O2",
             str(float_c),
             "-o",

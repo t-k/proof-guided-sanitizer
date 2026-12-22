@@ -1,0 +1,8 @@
+# PGS --pgs-strict x CertState x BuildMode x StatsMode PICT model
+CertState: None, MissingFile, CorruptJson, SchemaV1, NotInCert, Valid
+BuildMode: CompileOnly, CompileLink, MixedCxx, ObjectLink
+StrictMode: Strict, Fallback
+StatsMode: WithStats, NoStats
+
+# ObjectLink has no source files to match against certificate entries
+IF [BuildMode] = "ObjectLink" THEN [CertState] <> "NotInCert";

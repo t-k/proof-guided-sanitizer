@@ -1,0 +1,13 @@
+Annotation	Location	TypeShape
+requires	Function	Pointer
+refine	Param	Scalar
+refine	Typedef	Scalar
+refine	StructField	Scalar
+nullable	Param	Pointer
+array	Param	Pointer
+pal_admit	Function	Scalar
+pal_ignore	Body	Scalar
+out	Param	Pointer
+consumes	Param	Pointer
+cursor	Param	Pointer
+overlay	StructField	StructWithPtr

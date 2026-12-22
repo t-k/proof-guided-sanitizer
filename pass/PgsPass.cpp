@@ -77,6 +77,7 @@ struct RegionCheck {
     uint64_t Align = 1;
     bool IsWrite = false;
     bool AllowNullWhenEmpty = false;
+    bool AllowNull = false;
 };
 
 struct DisjointPair {
@@ -230,12 +231,16 @@ bool computeFileSha256(StringRef Path, std::string &OutHex) {
 bool parseFuncCert(StringRef Name, const json::Object &Obj, FuncCert &Out) {
     Out.Name = Name.str();
     auto Status = Obj.getString("status");
-    if (!Status || *Status != "verified") {
+    if (!Status)
+        return false;
+    if (*Status == "unverified") {
         Out.Verified = false;
         return true;
     }
+    if (*Status != "verified")
+        return false;
     auto ParamCount = Obj.getInteger("param_count");
-    if (!ParamCount || *ParamCount < 0)
+    if (!ParamCount || *ParamCount < 0 || *ParamCount > UINT32_MAX)
         return false;
     Out.ParamCount = static_cast<unsigned>(*ParamCount);
 
@@ -278,7 +283,8 @@ bool parseFuncCert(StringRef Name, const json::Object &Obj, FuncCert &Out) {
         auto AllowNull = RO->getBoolean("allow_null_when_empty");
         if (!PtrP || !PName || !LKind || !ESize || !Align || !IsW || !AllowNull)
             return false;
-        if (*PtrP < 0 || *ESize <= 0 || *Align <= 0 || ((*Align & (*Align - 1)) != 0))
+        if (*PtrP < 0 || *PtrP > UINT32_MAX || *ESize <= 0 || *Align <= 0 ||
+            ((*Align & (*Align - 1)) != 0))
             return false;
         RC.PtrParam = static_cast<unsigned>(*PtrP);
         RC.ParamName = PName->str();
@@ -287,9 +293,19 @@ bool parseFuncCert(StringRef Name, const json::Object &Obj, FuncCert &Out) {
         RC.Align = static_cast<uint64_t>(*Align);
         RC.IsWrite = *IsW;
         RC.AllowNullWhenEmpty = *AllowNull;
+        if (RO->get("allow_null")) {
+            auto AN = RO->getBoolean("allow_null");
+            if (!AN)
+                return false;
+            RC.AllowNull = *AN;
+            if (RC.AllowNull && !RC.AllowNullWhenEmpty)
+                return false;
+        } else {
+            RC.AllowNull = false;
+        }
         if (RC.LenKind == "param") {
             auto LP = RO->getInteger("len_param");
-            if (!LP || *LP < 0)
+            if (!LP || *LP < 0 || *LP > UINT32_MAX)
                 return false;
             RC.LenParam = static_cast<unsigned>(*LP);
         } else if (RC.LenKind == "const") {
@@ -456,11 +472,12 @@ bool loadFileCert(StringRef CertPath, StringRef RealSourcePath,
         ErrMsg = "unsupported certificate schema_version";
         return false;
     }
-    if (*Version == 2) {
-        ErrMsg = "outdated certificate schema_version 2 (tu_sha256 now binds raw linemarker-preserving .i snapshots); regenerate with pgs-verify";
+    if (*Version == 1 || *Version == 2 || *Version == 3) {
+        ErrMsg = "outdated certificate schema_version " + std::to_string(*Version) +
+                 " (schema_version 4 with hardened soundness checks and tu_sha256 is required); regenerate with pgs-verify";
         return false;
     }
-    if (*Version != 1 && *Version != 3) {
+    if (*Version != 4) {
         ErrMsg = "unsupported certificate schema_version";
         return false;
     }
@@ -494,21 +511,12 @@ bool loadFileCert(StringRef CertPath, StringRef RealSourcePath,
     }
     Out.Sha256 = Sha->str();
 
-    if (*Version == 3) {
-        auto TuSha = FileObj->getString("tu_sha256");
-        if (!TuSha || !isHex64(*TuSha)) {
-            ErrMsg = "schema_version 3 certificate requires a valid 64-hex tu_sha256";
-            return false;
-        }
-        Out.TuSha256 = TuSha->str();
-    } else if (FileObj->find("tu_sha256") != FileObj->end()) {
-        auto TuSha = FileObj->getString("tu_sha256");
-        if (!TuSha || !isHex64(*TuSha)) {
-            ErrMsg = "malformed tu_sha256 in certificate";
-            return false;
-        }
-        Out.TuSha256 = TuSha->str();
+    auto TuSha = FileObj->getString("tu_sha256");
+    if (!TuSha || !isHex64(*TuSha)) {
+        ErrMsg = "schema_version 4 certificate requires a valid 64-hex tu_sha256";
+        return false;
     }
+    Out.TuSha256 = TuSha->str();
 
     const json::Object *Funcs = FileObj->getObject("functions");
     if (!Funcs) {
@@ -773,7 +781,10 @@ bool validateWrapperInputs(const Function &F, const FuncCert &Cert) {
     }
 
     // Track which pointer parameters are covered by at least one RegionCheck
-    // and their minimum guaranteed single-struct byte size.
+    // and their minimum guaranteed non-null single-struct byte size.
+    const DataLayout &DL = F.getParent()->getDataLayout();
+    unsigned PtrBits = DL.getPointerSizeInBits();
+    uint64_t PtrBytes = DL.getPointerSize();
     SmallVector<bool, 8> PtrCovered(F.arg_size(), false);
     SmallVector<uint64_t, 8> PtrMinBytes(F.arg_size(), 0);
     for (const RegionCheck &RC : Cert.Regions) {
@@ -782,32 +793,38 @@ bool validateWrapperInputs(const Function &F, const FuncCert &Cert) {
         if (!F.getArg(RC.PtrParam)->getType()->isPointerTy())
             return false;
         PtrCovered[RC.PtrParam] = true;
-        if (RC.LenKind == "const" && RC.LenConst >= 1) {
+        if (RC.LenKind == "const" && RC.LenConst >= 1 &&
+            !RC.AllowNull && !RC.AllowNullWhenEmpty) {
             PtrMinBytes[RC.PtrParam] = std::max(PtrMinBytes[RC.PtrParam], RC.ElemSize);
         }
         if (RC.LenKind == "param") {
             if (RC.LenParam >= F.arg_size())
                 return false;
-            if (!F.getArg(RC.LenParam)->getType()->isIntegerTy())
+            Type *LenTy = F.getArg(RC.LenParam)->getType();
+            if (!LenTy->isIntegerTy() || LenTy->getIntegerBitWidth() > PtrBits)
                 return false;
         }
     }
 
-    // Validate struct-member region checks: base struct pointer MUST be checked first
-    // and field offsets MUST fit within the verified struct size!
+    // Validate struct-member region checks: base struct pointer (and len base struct) MUST
+    // be non-null checked first and field offsets MUST fit within the verified struct size!
     for (const MemberRegionCheck &MC : Cert.MemberRegions) {
         if (MC.BaseParam >= F.arg_size() || !PtrCovered[MC.BaseParam])
             return false;
-        if (MC.PtrFieldOffset + sizeof(void *) > PtrMinBytes[MC.BaseParam])
+        if (MC.PtrFieldOffset + PtrBytes > PtrMinBytes[MC.BaseParam])
             return false;
         if (MC.LenKind == "param") {
-            if (MC.LenParam >= F.arg_size() ||
-                !F.getArg(MC.LenParam)->getType()->isIntegerTy())
+            if (MC.LenParam >= F.arg_size())
+                return false;
+            Type *LenTy = F.getArg(MC.LenParam)->getType();
+            if (!LenTy->isIntegerTy() || LenTy->getIntegerBitWidth() > PtrBits)
                 return false;
         } else if (MC.LenKind == "member") {
             if (MC.LenBaseParam >= F.arg_size() || !PtrCovered[MC.LenBaseParam])
                 return false;
             if (MC.LenFieldOffset + (MC.LenFieldBits / 8) > PtrMinBytes[MC.LenBaseParam])
+                return false;
+            if (MC.LenFieldBits > PtrBits)
                 return false;
         }
     }
@@ -829,6 +846,9 @@ bool validateWrapperInputs(const Function &F, const FuncCert &Cert) {
             return false;
         unsigned LhsBits = F.getArg(SP.LhsParam)->getType()->getIntegerBitWidth();
         if (SP.RhsKind == "const") {
+            if (SP.RhsConst < 0 && !CmpInst::isSigned(Pred) &&
+                Pred != CmpInst::ICMP_EQ && Pred != CmpInst::ICMP_NE)
+                return false;
             bool IsSigned = CmpInst::isSigned(Pred) || SP.RhsConst < 0;
             if (!constFitsIntType(SP.RhsConst, LhsBits, IsSigned))
                 return false;
@@ -908,14 +928,17 @@ bool emitBoundaryWrapper(Function &WrapperF,
         Value *C1 = buildRegionCount(Builder, WrapperF, R1, SizeT);
         Value *N0 = Builder.CreateGlobalString(R0.ParamName, ".pgs.p0");
         Value *N1 = Builder.CreateGlobalString(R1.ParamName, ".pgs.p1");
+        auto nullPolicyOf = [](const RegionCheck &RC) -> int {
+            return RC.AllowNull ? 2 : (RC.AllowNullWhenEmpty ? 1 : 0);
+        };
         Builder.CreateCall(
             Check2RegionsDisjointFn,
             {WrapperF.getArg(R0.PtrParam), C0, ConstantInt::get(SizeT, R0.ElemSize),
              ConstantInt::get(SizeT, R0.Align), ConstantInt::get(I32Ty, R0.IsWrite ? 1 : 0),
-             ConstantInt::get(I32Ty, R0.AllowNullWhenEmpty ? 1 : 0),
+             ConstantInt::get(I32Ty, nullPolicyOf(R0)),
              WrapperF.getArg(R1.PtrParam), C1, ConstantInt::get(SizeT, R1.ElemSize),
              ConstantInt::get(SizeT, R1.Align), ConstantInt::get(I32Ty, R1.IsWrite ? 1 : 0),
-             ConstantInt::get(I32Ty, R1.AllowNullWhenEmpty ? 1 : 0),
+             ConstantInt::get(I32Ty, nullPolicyOf(R1)),
              FuncNameStr, N0, N1});
         Stats.BoundaryRegionChecks += 2;
         Stats.BoundaryDisjointChecks += 1;
@@ -926,8 +949,14 @@ bool emitBoundaryWrapper(Function &WrapperF,
     for (const RegionCheck &RC : Cert.Regions) {
         Value *PtrVal = WrapperF.getArg(RC.PtrParam);
         Value *CountVal = buildRegionCount(Builder, WrapperF, RC, SizeT);
-        RegionCounts.push_back(CountVal);
+        Value *EffectiveCount = CountVal;
+        if (RC.AllowNull) {
+            Value *IsNull = Builder.CreateICmpEQ(PtrVal, ConstantPointerNull::get(PtrTy));
+            EffectiveCount = Builder.CreateSelect(IsNull, ConstantInt::get(SizeT, 0), CountVal);
+        }
+        RegionCounts.push_back(EffectiveCount);
         Value *ParamStr = Builder.CreateGlobalString(RC.ParamName, ".pgs.param");
+        int NullPolicy = RC.AllowNull ? 2 : (RC.AllowNullWhenEmpty ? 1 : 0);
         Builder.CreateCall(
             CheckRegionFn,
             {PtrVal,
@@ -935,7 +964,7 @@ bool emitBoundaryWrapper(Function &WrapperF,
              ConstantInt::get(SizeT, RC.ElemSize),
              ConstantInt::get(SizeT, RC.Align),
              ConstantInt::get(I32Ty, RC.IsWrite ? 1 : 0),
-             ConstantInt::get(I32Ty, RC.AllowNullWhenEmpty ? 1 : 0),
+             ConstantInt::get(I32Ty, NullPolicy),
              FuncNameStr,
              ParamStr});
         Stats.BoundaryRegionChecks++;
@@ -1279,6 +1308,9 @@ public:
                 continue;
             }
             if (!validateWrapperInputs(F, FC)) {
+                if (StrictMode)
+                    report_fatal_error(Twine("PGS: certificate validation failed for ") +
+                                       F.getName());
                 errs() << "PGS warning: certificate validation failed for " << F.getName()
                        << " (fail-closed)\n";
                 Stats.UnverifiedFunctions++;
@@ -1318,7 +1350,9 @@ public:
         // ASan-instrumented callee into an ASan-elided caller (which would drop the callee's ASan).
         if (AnyAsanElided) {
             for (Function &F : M) {
-                if (!F.isDeclaration() && F.hasFnAttribute(Attribute::SanitizeAddress) &&
+                if (!F.isDeclaration() &&
+                    (F.hasFnAttribute(Attribute::SanitizeAddress) ||
+                     F.hasFnAttribute(Attribute::SanitizeHWAddress)) &&
                     F.hasFnAttribute(Attribute::AlwaysInline)) {
                     F.removeFnAttr(Attribute::AlwaysInline);
                     F.addFnAttr(Attribute::InlineHint);
@@ -1384,7 +1418,7 @@ llvmGetPassPluginInfo() {
     return {
         LLVM_PLUGIN_API_VERSION,
         "ProofGuidedSanitizer",
-        "0.6.0",
+        "0.7.0",
         [](PassBuilder &PB) {
             PB.registerPipelineStartEPCallback(
                 [](ModulePassManager &MPM, OptimizationLevel Level) {

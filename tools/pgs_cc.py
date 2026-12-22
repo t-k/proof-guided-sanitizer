@@ -84,7 +84,11 @@ def load_cert_files(cert_path: Optional[str]) -> Dict[str, dict]:
         return {}
     try:
         data = json.loads(Path(cert_path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
         files = data.get("files", {})
+        if not isinstance(files, dict):
+            return {}
         out: Dict[str, dict] = {}
         for k, v in files.items():
             try:
@@ -94,6 +98,55 @@ def load_cert_files(cert_path: Optional[str]) -> Dict[str, dict]:
         return out
     except Exception:
         return {}
+
+
+def validate_cert_strict(cert_path: Optional[str], key_file: Optional[str]) -> Optional[str]:
+    """
+    Validate certificate existence, optional HMAC-SHA256 signature, JSON structure,
+    and schema_version == 3 upfront in --pgs-strict mode.
+    Returns None if valid, or a diagnostic error string on failure.
+    """
+    if not cert_path:
+        return "missing certificate (--pgs-cert / PGS_CERT or --pgs-auto-verify is required in --pgs-strict mode)"
+    cert_p = Path(cert_path)
+    if not cert_p.is_file():
+        return f"certificate file not found: {cert_path}"
+    try:
+        cert_bytes = cert_p.read_bytes()
+    except OSError as e:
+        return f"cannot read certificate {cert_path}: {e}"
+    if key_file:
+        sig_p = Path(cert_path + ".sig")
+        key_p = Path(key_file)
+        if not sig_p.is_file() or not key_p.is_file():
+            return "missing .sig or key file for HMAC verification"
+        try:
+            kbytes = key_p.read_bytes().strip()
+            expected = sig_p.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as e:
+            return f"cannot read .sig or key file: {e}"
+        actual = hmac.new(kbytes, cert_bytes, hashlib.sha256).hexdigest()
+        if not kbytes or not hmac.compare_digest(expected, actual):
+            return f"HMAC-SHA256 signature mismatch for certificate: {cert_path}"
+    try:
+        data = json.loads(cert_bytes.decode("utf-8"))
+    except Exception as e:
+        return f"invalid JSON in certificate {cert_path}: {e}"
+    if not isinstance(data, dict):
+        return f"certificate root is not a JSON object: {cert_path}"
+    sv = data.get("schema_version")
+    if sv in (1, 2, 3):
+        return (
+            f"outdated certificate schema_version {sv} "
+            f"(schema_version 4 with hardened soundness checks and tu_sha256 is required); "
+            f"regenerate with pgs-verify"
+        )
+    if sv != 4:
+        return f"unsupported certificate schema_version: {sv}"
+    files = data.get("files")
+    if not isinstance(files, dict):
+        return f"certificate missing 'files' object: {cert_path}"
+    return None
 
 
 def build_dep_flags_for_snapshot(
@@ -618,25 +671,33 @@ def _run_compile(
             if vres.returncode != 0:
                 return vres.returncode
 
-        # In strict mode with a key file, verify HMAC BEFORE consulting untrusted JSON!
-        if pgs_strict and pgs_key_file and pgs_cert:
-            cert_p = Path(pgs_cert)
-            sig_p = Path(pgs_cert + ".sig")
-            key_p = Path(pgs_key_file)
-            if not cert_p.exists() or not sig_p.exists() or not key_p.exists():
-                print("PGS strict error: missing cert, .sig, or key file", file=sys.stderr)
+        is_object_only_link = (
+            (not compile_only)
+            and (not emit_asm_or_ir)
+            and (not c_sources)
+            and (not cxx_sources)
+            and (not other_sources)
+        )
+        # In strict mode, validate certificate existence, HMAC signature (when key_file is set),
+        # JSON syntax, and schema_version == 4 BEFORE any compilation or fallback path!
+        # For object-only link (e.g. `pgs-cc --pgs-auto-verify --pgs-strict a.o b.o -o app`),
+        # only validate when a certificate path was explicitly provided.
+        if pgs_strict and (pgs_cert or not is_object_only_link):
+            cert_err = validate_cert_strict(pgs_cert, pgs_key_file)
+            if cert_err is not None:
+                print(f"PGS strict error: {cert_err}", file=sys.stderr)
                 return 1
-            kbytes = key_p.read_bytes().strip()
-            expected = sig_p.read_text(encoding="utf-8").strip()
-            actual = hmac.new(kbytes, cert_p.read_bytes(), hashlib.sha256).hexdigest()
-            if not kbytes or not hmac.compare_digest(expected, actual):
+
+        cert_files = load_cert_files(pgs_cert)
+        if pgs_strict and not is_object_only_link:
+            certified_c_count = sum(1 for src in c_sources if str(Path(src).resolve()) in cert_files)
+            if certified_c_count == 0:
                 print(
-                    f"PGS strict error: HMAC-SHA256 signature mismatch for certificate: {pgs_cert}",
+                    f"PGS strict error: no input source files matched certificate {pgs_cert}",
                     file=sys.stderr,
                 )
                 return 1
 
-        cert_files = load_cert_files(pgs_cert)
         base_san_flags = (
             []
             if has_sanitize
@@ -816,7 +877,7 @@ def _run_compile(
                 is_in_cert = str(src_real) in cert_files
                 obj_out = td / f"tu_{idx}_{src_real.stem}.o"
 
-                if is_in_cert or pgs_strict:
+                if is_in_cert:
                     snap_i = td / f"tu_{idx}_{src_real.stem}.i"
                     rc, tu_sha, err = preprocess_snapshot(
                         src_real,
@@ -998,13 +1059,6 @@ def _run_compile(
         if Path(PAL_ROOT, "examples").exists():
             cmd += [f"-I{PAL_ROOT}/examples"]
         cenv = build_pass_env()
-        is_object_only_link = (
-            (not compile_only)
-            and (not emit_asm_or_ir)
-            and (not c_sources)
-            and (not cxx_sources)
-            and (not other_sources)
-        )
         fb_st_path: Optional[Path] = None
         if plugin_ok and pgs_cert and not is_object_only_link:
             cmd += [f"-fpass-plugin={PASS_PLUGIN}"]

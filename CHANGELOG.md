@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-22
+
+### Changed
+- **Certificate Schema `v4` (`schema_version: 4`)**:
+  - `pgs-verify` now emits `schema_version: 4` certificates and versions its verification cache key (`pgs-verify-v4`), isolating `--key-file` live runs from persistent F* `.checked` caches.
+  - `PgsPass` and `pgs-cc --pgs-strict` now reject `schema_version: 1`, `2`, and `3` certificates with an explicit regeneration diagnostic; re-run `pgs-verify` after upgrading.
+- **Strict mode fail-closed enforcement (`--pgs-strict`)**:
+  - `pgs-cc --pgs-strict` now upfront validates certificate existence, HMAC signature (when `--pgs-key-file` is set), JSON syntax, `schema_version == 4`, and that at least one input source file matches the certificate across `-c`, compile+link, and mixed C/C++ builds (while keeping object-only links like `pgs-cc --pgs-auto-verify --pgs-strict a.o b.o -o app` working).
+  - `PgsPass` now treats per-function `validateWrapperInputs` failures as fatal errors under `--pgs-strict` (instead of warning and continuing), rejects missing/unknown `status` values, rejects out-of-range integer indices (`> UINT32_MAX`), and uses target `DataLayout` pointer size.
+- **libFuzzer-compatible crash reporting (`runtime/pgs_rt.c`)**:
+  - `pgs_abort_now()` now flushes `stderr`, invokes `__sanitizer_print_stack_trace()` (when linked), and terminates with `abort()` instead of `_exit(1)` so `libFuzzer` saves `crash-*` artifacts and prints stack traces. Note: boundary violations now exit via `SIGABRT` rather than exit code `1`.
+
+### Fixed
+- **Fail-closed soundness hardening in `pgs-verify` (closing `v0.6.0` review findings)**:
+  - **Struct pointer fields (`audit_struct_fields_for_params`)**: Allowlist-based recursive audit of struct parameters (including nested structs, anonymous structs/members, typedef chains, and fixed-size arrays of structs/pointers) now rejects any unchecked pointer field, union, bitfield, flexible array member, ambiguous/shadowed struct tag, or `_nullable` `base_param` / `len_base_param` used in `member_regions`.
+  - **PAL annotation allowlist (`audit_function_pal_annotations`)**: Audits all Clang AST `AnnotateAttr` nodes across `FunctionDecl`, `ParmVarDecl`, function body (`CompoundStmt`), referenced `TypedefDecl`, and recursive `RecordDecl` / `FieldDecl` nodes (stripping comments and rejecting cross-file spans). Rejects `_refine*`, `_out`, `_consumes`, `_cursor`, `_overlay`, `_owning`, `_pal_admit`, `_pal_ignore`, `_pal_overread`, and all other unsupported annotations at any location.
+  - **Undefined external callees & transitive F* `assume` audit (`audit_direct_callees` / `run_pal_and_fstar`)**: Rejects calls to functions without in-TU definitions outside a minimal built-in allowlist, and scans all transitively referenced `.fst` / `.fsti` modules (`Func_*`, `FuncImpl_*`, `FuncSpec_*`, `Struct_*`, `Global_*`, `Let_*`, `Type_*`) for `assume` / `admit` / `admitP` / `magic` / `unsafe_coerce`.
+  - **`_nullable` pointer boundary checks (`runtime/pgs_rt.{h,c}`, `pass/PgsPass.cpp`, `tools/pgs_verify.py`)**: Added `PGS_NULL_ALWAYS` (`allow_null: true`) so verified `_nullable` pointer parameters accept `NULL` cleanly while still checking alignment, bounds, and ASan shadow state for non-NULL pointers. Out-of-range null policy values return `PGS_ERR_INVALID_META`.
+  - **Integer constant parsing & return-type guards (`tools/pgs_verify.py`)**: Fixed `parse_int_const` for octal (`010`), binary (`0b...`), invalid octal (`08` -> fail-closed), strict C integer suffixes, and octal linear scale factors (`010 * n`); corrected 64-bit unsigned max constants (`(1 << 64) - 1`); checked `param_by_name` before `STD_INT_LIMITS`; isolated constants exceeding `INT64_MAX` per-function; and rejected non-scalar/non-pointer value returns (e.g., large structs adding LLVM `sret`).
+  - **PAL repository URL**: Aligned `README.md` with CI (`https://github.com/FStarLang/pal`).
+
+### Added
+- **Verification & CI gates**:
+  - Enabled `.github/workflows/real-proof.yml` on `pull_request` (when `Makefile`, `tools/**`, `pass/**`, `runtime/**`, `examples/**`, `tests/test_real_proof_ci.py`, or the workflow change) and `push` to `main`.
+  - Strengthened `models/PgsPipeline.tla` with independent `NoUnsoundExecution` / `StrictBlocksInvalid` invariants and 4 negative `.cfg` variants verified in `make tla` to trigger real invariant violations.
+  - Added PICT 2-way models `models/pgs_pal_annotations.pict` (87 rows) and `models/pgs_strict_matrix.pict` (24 rows), real PAL+F* soundness regression and `_nullable` E2E tests in `tests/test_real_proof_ci.py`, and libFuzzer `crash-*` artifact tests in `tests/test_ci_portable.py`.
+  - Expanded `tests/test_rt_math.c`, `tests/cbmc_rt_harness.c` (full equivalence to single-region validators), and `make mutation-rt` (`runtime/pgs_rt.c:1-155`, 172/172 mutants killed) to cover `pgs_validate_2regions_disjoint_math` and `PGS_NULL_ALWAYS`.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added

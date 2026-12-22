@@ -50,6 +50,10 @@ PULSE_EQUIV_ROOT = os.environ.get(
     "PULSE_EQUIV_ROOT", os.path.expanduser("~/work/pulse-equiv")
 )
 
+VERIFIER_RULES_VERSION = "pgs-verify-v4"
+CERT_INT64_MIN = -(1 << 63)
+CERT_INT64_MAX = (1 << 63) - 1
+
 STD_INT_LIMITS: Dict[str, int] = {
     "INT8_MIN": -128,
     "INT8_MAX": 127,
@@ -60,12 +64,21 @@ STD_INT_LIMITS: Dict[str, int] = {
     "INT32_MIN": -2147483648,
     "INT32_MAX": 2147483647,
     "UINT32_MAX": 4294967295,
-    "INT64_MIN": -9223372036854775808,
-    "INT64_MAX": 9223372036854775807,
-    "UINT64_MAX": 18446744073744073709551615,
+    "INT64_MIN": -(1 << 63),
+    "INT64_MAX": (1 << 63) - 1,
+    "UINT64_MAX": (1 << 64) - 1,
     "INT_MIN": -2147483648,
     "INT_MAX": 2147483647,
     "UINT_MAX": 4294967295,
+    "LONG_MIN": -(1 << 63),
+    "LONG_MAX": (1 << 63) - 1,
+    "ULONG_MAX": (1 << 64) - 1,
+    "SIZE_MAX": (1 << 64) - 1,
+    "PTRDIFF_MIN": -(1 << 63),
+    "PTRDIFF_MAX": (1 << 63) - 1,
+    "INTPTR_MIN": -(1 << 63),
+    "INTPTR_MAX": (1 << 63) - 1,
+    "UINTPTR_MAX": (1 << 64) - 1,
 }
 
 # LP64 arm64/x86_64 C scalar type layout: (size, align, is_signed)
@@ -114,8 +127,50 @@ PAL_INDICATOR_ANNOTATIONS = {
     "pal-pure",
     "pal-total",
     "pal-nullable",
-    "pal-out",
     "pal-mutable",
+}
+ALLOWED_FN_ANNOTATIONS = {
+    "pal-requires",
+    "pal-ensures",
+    "pal-pure",
+    "pal-total",
+    "pal-rec",
+    "pal-decreases",
+}
+ALLOWED_PARAM_ANNOTATIONS = {
+    "pal-array",
+    "pal-arrayptr",
+    "pal-mutable",
+    "pal-nullable",
+}
+ALLOWED_BODY_ANNOTATIONS = {
+    "pal-invariant",
+    "pal-decreases",
+    "pal-assert",
+    "pal-ghost-stmt",
+    "pal-do-while-first",
+    "pal-do-while-cond",
+}
+ALLOWED_FIELD_ANNOTATIONS = {
+    "pal-array",
+    "pal-arrayptr",
+}
+ALLOWED_EXTERNAL_CALLEES = {
+    "__pal_c_assert",
+    "pal_c_assert_enabled",
+    "__builtin_expect",
+    "__builtin_bswap16",
+    "__builtin_bswap32",
+    "__builtin_bswap64",
+    "__builtin_clz",
+    "__builtin_clzl",
+    "__builtin_clzll",
+    "__builtin_ctz",
+    "__builtin_ctzl",
+    "__builtin_ctzll",
+    "__builtin_popcount",
+    "__builtin_popcountl",
+    "__builtin_popcountll",
 }
 
 
@@ -678,10 +733,27 @@ def parse_int_const(tok: str) -> Optional[int]:
     tok = tok.strip()
     if tok in STD_INT_LIMITS:
         return STD_INT_LIMITS[tok]
-    m = re.match(r"^(-?(?:0x[0-9a-fA-F]+|\d+))[uUlL]*$", tok)
-    if m:
-        return int(m.group(1), 0)
-    return None
+    m = re.match(
+        r"^(-?)(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)"
+        r"(?:[uU](?:ll|LL|[lL])?|(?:ll|LL|[lL])[uU]?)?$",
+        tok,
+    )
+    if not m:
+        return None
+    sign = -1 if m.group(1) == "-" else 1
+    lit = m.group(2)
+    try:
+        if lit.startswith(("0x", "0X")):
+            val = int(lit, 16)
+        elif lit.startswith(("0b", "0B")):
+            val = int(lit, 2)
+        elif lit.startswith("0") and len(lit) > 1:
+            val = int(lit, 8)
+        else:
+            val = int(lit, 10)
+    except ValueError:
+        return None
+    return sign * val
 
 
 def invert_op(op: str) -> str:
@@ -747,12 +819,585 @@ def check_c2pulse_divergence(fn_text: str) -> bool:
                 continue
             cleaned = strip_c_comments(s).strip()
             if cleaned and not re.match(
-                r"^(_requires|_ensures|_invariant|_decreases|_assert|_ghost_stmt|"
-                r"_refine|_refines|_refine_always|_refine_uninit|_refine_value)\b",
+                r"^(_requires|_ensures|_invariant|_decreases|_assert|_ghost_stmt)\b",
                 cleaned,
             ):
                 return True
     return False
+
+
+def _strip_fstar_comments(txt: str) -> str:
+    """Strip nested (* ... *) comments and // line comments from F* source text."""
+    out: List[str] = []
+    i = 0
+    n = len(txt)
+    depth = 0
+    in_str = False
+    while i < n:
+        if depth > 0:
+            if txt[i : i + 2] == "(*":
+                depth += 1
+                i += 2
+            elif txt[i : i + 2] == "*)":
+                depth -= 1
+                i += 2
+                if depth == 0:
+                    out.append(" ")
+            else:
+                i += 1
+            continue
+        if in_str:
+            if txt[i] == "\\" and i + 1 < n:
+                out.append(txt[i : i + 2])
+                i += 2
+            elif txt[i] == '"':
+                in_str = False
+                out.append(txt[i])
+                i += 1
+            else:
+                out.append(txt[i])
+                i += 1
+            continue
+        if txt[i : i + 2] == "(*":
+            depth = 1
+            i += 2
+            continue
+        if txt[i : i + 2] == "//":
+            while i < n and txt[i] != "\n":
+                i += 1
+            continue
+        if txt[i] == '"':
+            in_str = True
+        out.append(txt[i])
+        i += 1
+    return "".join(out)
+
+
+def _index_annotate_attrs(
+    ast: Dict[str, Any], default_file: Path, file_bytes_cache: Dict[str, bytes]
+) -> Dict[int, str]:
+    """
+    Walk Clang's `-ast-dump=json` tree in preorder and resolve every `AnnotateAttr`
+    node's exact annotation string (e.g. 'pal-requires', 'pal-refine') from its
+    spellingLoc source slice. Fail-closed: returns '<unknown-annotate>' if unreadable.
+    """
+    last_file: List[Optional[str]] = [str(default_file.resolve())]
+    resolve_cache: Dict[str, str] = {}
+    ann_map: Dict[int, str] = {}
+
+    def _visit_loc_for_spell(loc_obj: Any) -> Tuple[Optional[str], Optional[int], Optional[int]]:
+        if not isinstance(loc_obj, dict):
+            return last_file[0], None, None
+        saved_file = last_file[0]
+        spell_file: Optional[str] = None
+        spell_off: Optional[int] = None
+        spell_len: Optional[int] = None
+        has_sub = False
+        if "file" in loc_obj and isinstance(loc_obj["file"], str):
+            last_file[0] = _resolve_file_str(loc_obj["file"], resolve_cache)
+            saved_file = last_file[0]
+        if "spellingLoc" in loc_obj and isinstance(loc_obj["spellingLoc"], dict):
+            has_sub = True
+            last_file[0] = saved_file
+            spell_file, spell_off, spell_len = _visit_loc_for_spell(loc_obj["spellingLoc"])
+        if "expansionLoc" in loc_obj and isinstance(loc_obj["expansionLoc"], dict):
+            has_sub = True
+            _visit_loc_for_spell(loc_obj["expansionLoc"])
+        for k, v in loc_obj.items():
+            if k in ("file", "spellingLoc", "expansionLoc", "includedFrom"):
+                continue
+            if isinstance(v, (dict, list)):
+                _walk(v)
+        if not has_sub:
+            return (
+                last_file[0],
+                loc_obj.get("offset") if isinstance(loc_obj.get("offset"), int) else None,
+                loc_obj.get("tokLen") if isinstance(loc_obj.get("tokLen"), int) else None,
+            )
+        return (
+            spell_file if spell_file is not None else saved_file,
+            spell_off,
+            spell_len,
+        )
+
+    def _slice_annotation(
+        f_path: Optional[str],
+        b_off: Optional[int],
+        e_off: Optional[int],
+        e_len: Optional[int],
+    ) -> str:
+        if not f_path or b_off is None or e_off is None:
+            return "<unknown-annotate>"
+        raw = file_bytes_cache.get(f_path)
+        if raw is None:
+            try:
+                raw = Path(f_path).read_bytes()
+                file_bytes_cache[f_path] = raw
+            except OSError:
+                return "<unknown-annotate>"
+        end_pos = e_off + (e_len if e_len is not None else 1)
+        if b_off < 0 or end_pos > len(raw) or b_off >= end_pos:
+            return "<unknown-annotate>"
+        frag = strip_c_comments(raw[b_off:end_pos].decode("utf-8", errors="replace"))
+        # Match first string literal argument to annotate("...") without matching comments
+        m = re.search(r'"((?:[^"\\]|\\.)*)"', frag)
+        if not m:
+            return "<unknown-annotate>"
+        raw_ann = m.group(1)
+        if raw_ann.startswith("pal-") and ":" in raw_ann:
+            return raw_ann.split(":", 1)[0]
+        return raw_ann
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            kind = node.get("kind")
+            b_info: Tuple[Optional[str], Optional[int], Optional[int]] = (None, None, None)
+            e_info: Tuple[Optional[str], Optional[int], Optional[int]] = (None, None, None)
+            for k, v in node.items():
+                if k == "loc" and isinstance(v, dict):
+                    _visit_loc_for_spell(v)
+                elif k == "range" and isinstance(v, dict):
+                    if "begin" in v and isinstance(v["begin"], dict):
+                        b_info = _visit_loc_for_spell(v["begin"])
+                    if "end" in v and isinstance(v["end"], dict):
+                        e_info = _visit_loc_for_spell(v["end"])
+                elif isinstance(v, (dict, list)):
+                    _walk(v)
+            if kind == "AnnotateAttr":
+                if b_info[0] and e_info[0] and b_info[0] != e_info[0]:
+                    ann_map[id(node)] = "<unknown-annotate>"
+                else:
+                    f_path = b_info[0] or e_info[0]
+                    ann_map[id(node)] = _slice_annotation(f_path, b_info[1], e_info[1], e_info[2])
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(ast)
+    return ann_map
+
+
+def _index_ast_types(
+    ast: Dict[str, Any],
+) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, List[Dict[str, Any]]]]:
+    """Index all TypedefDecl and complete RecordDecl nodes in the AST by name."""
+    typedefs: Dict[str, List[Dict[str, Any]]] = {}
+    records: Dict[str, List[Dict[str, Any]]] = {}
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            kind = node.get("kind")
+            name = node.get("name")
+            if kind == "TypedefDecl" and isinstance(name, str) and name:
+                typedefs.setdefault(name, []).append(node)
+            elif kind == "RecordDecl" and isinstance(name, str) and name:
+                if node.get("completeDefinition") or any(
+                    isinstance(c, dict) and c.get("kind") == "FieldDecl"
+                    for c in node.get("inner", [])
+                ):
+                    records.setdefault(name, []).append(node)
+            for c in node.get("inner", []):
+                _walk(c)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(ast)
+    return typedefs, records
+
+
+def _collect_referenced_type_names(node: Any, out: Set[str]) -> None:
+    """Collect candidate typedef/struct identifiers referenced anywhere in an AST subtree."""
+    if isinstance(node, dict):
+        t_obj = node.get("type")
+        if isinstance(t_obj, dict):
+            for key in ("qualType", "desugaredQualType"):
+                val = t_obj.get(key)
+                if isinstance(val, str):
+                    for tok in re.findall(r"\b[A-Za-z_]\w*\b", val):
+                        out.add(tok)
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                _collect_referenced_type_names(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_referenced_type_names(item, out)
+
+
+def audit_function_pal_annotations(
+    decl: Dict[str, Any],
+    req_exprs: List[str],
+    ann_map: Dict[int, str],
+    typedef_index: Dict[str, List[Dict[str, Any]]],
+    record_index: Dict[str, List[Dict[str, Any]]],
+) -> Tuple[bool, Optional[str], Dict[int, Set[str]], bool]:
+    """
+    Allowlist audit of ALL AnnotateAttr nodes affecting a FunctionDecl:
+      - FunctionDecl direct attributes
+      - ParmVarDecl attributes (returned per-param so callers never rely on text regex)
+      - Transitive TypedefDecl attributes referenced by signature or body
+      - Transitive RecordDecl & FieldDecl attributes referenced by signature or body
+      - Function body (CompoundStmt) attributes
+    Returns (ok, error_reason, param_anns_by_index, has_any_pal_annotation).
+    """
+    inner = decl.get("inner", [])
+    has_any_pal = False
+
+    # 1. FunctionDecl direct AnnotateAttr
+    fn_req_count = 0
+    for c in inner:
+        if not isinstance(c, dict) or c.get("kind") != "AnnotateAttr":
+            continue
+        ann = ann_map.get(id(c), "<unknown-annotate>")
+        if ann.startswith("pal-"):
+            has_any_pal = True
+        if ann in UNSOUND_PAL_ANNOTATIONS:
+            return False, f"unsound_function_annotation:{ann}", {}, has_any_pal
+        if ann not in ALLOWED_FN_ANNOTATIONS:
+            return False, f"unsupported_function_annotation:{ann}", {}, has_any_pal
+        if ann == "pal-requires":
+            fn_req_count += 1
+    if fn_req_count != len(req_exprs):
+        return False, "macro_hidden_function_annotations", {}, has_any_pal
+
+    # 2. ParmVarDecl AnnotateAttr
+    param_anns: Dict[int, Set[str]] = {}
+    parm_decls = [x for x in inner if isinstance(x, dict) and x.get("kind") == "ParmVarDecl"]
+    for idx, pdecl in enumerate(parm_decls):
+        pname = pdecl.get("name", f"arg{idx}")
+        p_set: Set[str] = set()
+        for pc in pdecl.get("inner", []):
+            if not isinstance(pc, dict) or pc.get("kind") != "AnnotateAttr":
+                continue
+            ann = ann_map.get(id(pc), "<unknown-annotate>")
+            if ann.startswith("pal-"):
+                has_any_pal = True
+            if ann not in ALLOWED_PARAM_ANNOTATIONS:
+                return False, f"unsupported_param_annotation:{pname}:{ann}", {}, has_any_pal
+            p_set.add(ann)
+        param_anns[idx] = p_set
+
+    # 3. Function body (CompoundStmt) AnnotateAttr
+    def _audit_body(node: Any) -> Optional[str]:
+        nonlocal has_any_pal
+        if isinstance(node, dict):
+            if node.get("kind") == "AnnotateAttr":
+                ann = ann_map.get(id(node), "<unknown-annotate>")
+                if ann.startswith("pal-"):
+                    has_any_pal = True
+                if ann in UNSOUND_PAL_ANNOTATIONS:
+                    return f"unsound_body_annotation:{ann}"
+                if ann not in ALLOWED_BODY_ANNOTATIONS:
+                    return f"unsupported_body_annotation:{ann}"
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    err = _audit_body(v)
+                    if err:
+                        return err
+        elif isinstance(node, list):
+            for item in node:
+                err = _audit_body(item)
+                if err:
+                    return err
+        return None
+
+    for c in inner:
+        if isinstance(c, dict) and c.get("kind") == "CompoundStmt":
+            berr = _audit_body(c)
+            if berr:
+                return False, berr, {}, has_any_pal
+
+    # 4. Transitive TypedefDecl & RecordDecl / FieldDecl AnnotateAttr
+    ref_names: Set[str] = set()
+    _collect_referenced_type_names(decl, ref_names)
+    visited_types: Set[str] = set()
+    queue = list(ref_names)
+    while queue:
+        tname = queue.pop()
+        if tname in visited_types:
+            continue
+        visited_types.add(tname)
+
+        for td in typedef_index.get(tname, []):
+            for tc in td.get("inner", []):
+                if isinstance(tc, dict) and tc.get("kind") == "AnnotateAttr":
+                    ann = ann_map.get(id(tc), "<unknown-annotate>")
+                    return False, f"unsupported_typedef_annotation:{tname}:{ann}", {}, True
+            sub_names: Set[str] = set()
+            _collect_referenced_type_names(td, sub_names)
+            for sn in sub_names:
+                if sn not in visited_types:
+                    queue.append(sn)
+
+        def _audit_record_node(rd: Dict[str, Any], label: str) -> Optional[str]:
+            for rc in rd.get("inner", []):
+                if not isinstance(rc, dict):
+                    continue
+                rk = rc.get("kind")
+                if rk == "AnnotateAttr":
+                    ann = ann_map.get(id(rc), "<unknown-annotate>")
+                    return f"unsupported_record_annotation:{label}:{ann}"
+                if rk == "RecordDecl":
+                    nested_lbl = rc.get("name") or f"{label}.<anon>"
+                    nerr = _audit_record_node(rc, nested_lbl)
+                    if nerr:
+                        return nerr
+                    continue
+                if rk == "FieldDecl":
+                    fname = rc.get("name", "<anon>")
+                    for fc in rc.get("inner", []):
+                        if isinstance(fc, dict) and fc.get("kind") == "AnnotateAttr":
+                            ann = ann_map.get(id(fc), "<unknown-annotate>")
+                            if ann not in ALLOWED_FIELD_ANNOTATIONS:
+                                return f"unsupported_field_annotation:{label}.{fname}:{ann}"
+                    sub_names = set()
+                    _collect_referenced_type_names(rc, sub_names)
+                    for sn in sub_names:
+                        if sn not in visited_types:
+                            queue.append(sn)
+            return None
+
+        for rd in record_index.get(tname, []):
+            rerr = _audit_record_node(rd, tname)
+            if rerr:
+                return False, rerr, {}, True
+
+    return True, None, param_anns, has_any_pal
+
+
+def _strip_fixed_array_dims(t_str: str) -> Tuple[str, bool]:
+    """Strip trailing fixed-size array dimensions `[N]` from a C type string."""
+    s = t_str.strip()
+    is_arr = False
+    while True:
+        m = re.match(r"^(.+?)\s*\[\s*\d+\s*\]$", s)
+        if not m:
+            break
+        s = m.group(1).strip()
+        is_arr = True
+    return s, is_arr
+
+
+def _resolve_typedef_chain(
+    t_str: str, typedef_index: Dict[str, List[Dict[str, Any]]]
+) -> Tuple[str, bool, bool]:
+    """
+    Resolve typedefs and fixed array dimensions to a fixpoint.
+    Returns (resolved_base_type, saw_array, ambiguous_typedef).
+    """
+    cur = t_str.strip()
+    saw_array = False
+    seen: Set[str] = set()
+    for _ in range(32):
+        cur, arr = _strip_fixed_array_dims(cur)
+        if arr:
+            saw_array = True
+        cur = strip_qualifiers(cur)
+        if cur in seen:
+            break
+        seen.add(cur)
+        if cur in SCALAR_TYPES or cur.startswith(("struct ", "union ")) or "*" in cur or "(" in cur:
+            break
+        tds = typedef_index.get(cur)
+        if not tds:
+            break
+        if len(tds) > 1:
+            return cur, saw_array, True
+        td_type = tds[0].get("type", {})
+        nxt = td_type.get("desugaredQualType") or td_type.get("qualType") or ""
+        if not nxt or nxt == cur:
+            break
+        cur = nxt.strip()
+    return cur, saw_array, False
+
+
+def _audit_record_closure_no_unchecked_ptrs(
+    struct_name: str,
+    record_index: Dict[str, List[Dict[str, Any]]],
+    typedef_index: Dict[str, List[Dict[str, Any]]],
+    record_layouts: Dict[str, Dict[str, Any]],
+    *,
+    allowed_top_field_offsets: Optional[Set[int]] = None,
+    allow_top_covered_ptrs: bool = False,
+) -> Optional[str]:
+    """
+    Allowlist-based recursive audit of `struct_name` and all nested/anonymous records.
+    Rejects:
+      - ambiguous/shadowed struct names (multiple RecordDecls with same name)
+      - unions, bitfields, flexible array members, anonymous/unnamed typedef structs
+      - ANY pointer-typed field (direct, nested, array-of-pointers, or via typedef)
+        UNLESS it is a direct top-level non-array field of a non-array, non-nullable
+        struct parameter whose offset is covered in `allowed_top_field_offsets` (and
+        whose pointee struct itself passes this audit).
+      - Any field type that cannot be resolved to a known scalar, safe struct, or
+        covered top-level pointer.
+    """
+    visited: Set[Tuple[str, bool]] = set()
+    stack: List[Tuple[str, bool]] = [(struct_name, allow_top_covered_ptrs)]
+
+    def _audit_record_children(
+        rd: Dict[str, Any], cur_label: str, is_top: bool, rl_fields: Dict[str, Any]
+    ) -> Optional[str]:
+        if rd.get("tagUsed") == "union":
+            return f"unsupported_union_in_struct:{cur_label}"
+        for child in rd.get("inner", []):
+            if not isinstance(child, dict):
+                continue
+            ckind = child.get("kind")
+            if ckind == "RecordDecl":
+                if child.get("tagUsed") == "union":
+                    return f"unsupported_union_in_struct:{cur_label}"
+                nested_lbl = child.get("name") or f"{cur_label}.<anon>"
+                nerr = _audit_record_children(child, nested_lbl, False, {})
+                if nerr:
+                    return nerr
+                continue
+            if ckind != "FieldDecl":
+                continue
+            fname = child.get("name", "<anon>")
+            if child.get("isBitfield"):
+                return f"unsupported_bitfield_in_struct:{cur_label}.{fname}"
+            t_obj = child.get("type", {})
+            qt = t_obj.get("qualType", "")
+            dt = t_obj.get("desugaredQualType", qt)
+            if re.search(r"\[\s*\]", qt) or re.search(r"\[\s*\]", dt):
+                return f"unsupported_flexible_array_in_struct:{cur_label}.{fname}"
+
+            resolved, saw_arr, ambig_td = _resolve_typedef_chain(dt or qt, typedef_index)
+            if ambig_td:
+                return f"ambiguous_typedef_in_struct:{cur_label}.{fname}"
+            if "union " in resolved or "(unnamed union" in resolved or "(anonymous union" in resolved:
+                return f"unsupported_union_in_struct:{cur_label}.{fname}"
+            if "(unnamed struct" in resolved or "(anonymous struct" in resolved:
+                # Inline anonymous struct fields are audited via child RecordDecl above;
+                # reject if it came from an external unnamed typedef struct (`typedef struct {...} T`)
+                # not defined as a direct child RecordDecl of `rd`.
+                has_inline_anon = any(
+                    isinstance(c, dict) and c.get("kind") == "RecordDecl" and not c.get("name")
+                    for c in rd.get("inner", [])
+                )
+                if not has_inline_anon:
+                    return f"unsupported_unnamed_struct_field:{cur_label}.{fname}"
+                continue
+            if "*" in resolved or "*" in qt or "*" in dt:
+                finfo = rl_fields.get(fname)
+                is_direct_covered = (
+                    is_top
+                    and not saw_arr
+                    and allowed_top_field_offsets is not None
+                    and finfo is not None
+                    and finfo.get("offset") in allowed_top_field_offsets
+                    and "[" not in qt
+                    and "[" not in dt
+                )
+                if is_direct_covered:
+                    fptr = parse_pointer_type(qt, dt, record_layouts)
+                    if not fptr:
+                        return f"unchecked_struct_pointer_field:{cur_label}.{fname}"
+                    if fptr[3] is not None:
+                        stack.append((fptr[3], False))
+                    continue
+                return f"unchecked_struct_pointer_field:{cur_label}.{fname}"
+            if resolved in SCALAR_TYPES:
+                continue
+            m_st = re.match(r"^struct\s+([A-Za-z_]\w*)$", resolved)
+            if m_st:
+                stack.append((m_st.group(1), False))
+                continue
+            return f"unsupported_struct_field_type:{cur_label}.{fname}:{resolved}"
+        return None
+
+    while stack:
+        cur, is_top = stack.pop()
+        key = (cur, is_top)
+        if key in visited:
+            continue
+        visited.add(key)
+
+        rds = record_index.get(cur)
+        rl = record_layouts.get(cur)
+        if not rds:
+            return f"unknown_struct_definition:{cur}"
+        if len(rds) > 1:
+            return f"ambiguous_struct_definition:{cur}"
+        rl_fields = rl.get("fields", {}) if isinstance(rl, dict) else {}
+        err = _audit_record_children(rds[0], cur, is_top, rl_fields)
+        if err:
+            return err
+    return None
+
+
+def audit_struct_fields_for_params(
+    params: List[Dict[str, Any]],
+    array_len_map: Dict[str, List[Tuple[str, int, int]]],
+    member_regions: List[Dict[str, Any]],
+    record_index: Dict[str, List[Dict[str, Any]]],
+    typedef_index: Dict[str, List[Dict[str, Any]]],
+    record_layouts: Dict[str, Dict[str, Any]],
+) -> Optional[str]:
+    """Ensure every pointer field in any struct parameter (including nested structs) is runtime-checked."""
+    covered_by_param: Dict[int, Set[int]] = {}
+    member_deref_params: Set[int] = set()
+    for mc in member_regions:
+        covered_by_param.setdefault(mc["base_param"], set()).add(mc["ptr_field_offset"])
+        member_deref_params.add(mc["base_param"])
+        if mc.get("len_kind") == "member" and "len_base_param" in mc:
+            member_deref_params.add(mc["len_base_param"])
+
+    for p in params:
+        if not p["is_pointer"] or not p.get("struct_name"):
+            continue
+        sname = p["struct_name"]
+        pidx = p["index"]
+        if p["is_nullable"] and pidx in member_deref_params:
+            return f"nullable_struct_with_member_region:{p['name']}"
+        is_single_nonnull_struct = (
+            (not p["is_array"])
+            and (p["name"] not in array_len_map)
+            and (not p["is_nullable"])
+        )
+        err = _audit_record_closure_no_unchecked_ptrs(
+            sname,
+            record_index,
+            typedef_index,
+            record_layouts,
+            allowed_top_field_offsets=covered_by_param.get(pidx, set()),
+            allow_top_covered_ptrs=is_single_nonnull_struct,
+        )
+        if err:
+            return err
+    return None
+
+
+def audit_direct_callees(
+    fn_name: str,
+    candidates: Dict[str, Dict[str, Any]],
+    all_defined_fn_names: Set[str],
+) -> Tuple[Set[str], Set[str], Set[str]]:
+    """
+    Compute transitive candidate closure for `fn_name`, plus:
+      - unverified_callees: in-TU defined functions that are not verified candidates
+      - undefined_external_callees: callees with no definition in this TU not in ALLOWED_EXTERNAL_CALLEES
+    """
+    closure: Set[str] = set()
+    unverified_callees: Set[str] = set()
+    undefined_external_callees: Set[str] = set()
+    stack = [fn_name]
+    while stack:
+        cur = stack.pop()
+        if cur in closure:
+            continue
+        closure.add(cur)
+        if cur in candidates:
+            for callee in candidates[cur]["direct_callees"]:
+                if callee in candidates:
+                    if callee not in closure:
+                        stack.append(callee)
+                elif callee in all_defined_fn_names:
+                    unverified_callees.add(callee)
+                elif callee not in ALLOWED_EXTERNAL_CALLEES:
+                    undefined_external_callees.add(callee)
+    return closure, unverified_callees, undefined_external_callees
 
 
 def run_clang_ast(
@@ -1141,6 +1786,7 @@ def run_pal_and_fstar(
 
     key_input = json.dumps(
         {
+            "rules_version": VERIFIER_RULES_VERSION,
             "tu_sha": tu_sha,
             "tool_fp": tool_fp,
             "funcs": sorted(func_names),
@@ -1156,10 +1802,6 @@ def run_pal_and_fstar(
     if use_cache and cache_marker.exists():
         return True, "cached"
 
-    cache_root.mkdir(parents=True, exist_ok=True)
-    fstar_cache = cache_root / "fstar_cache"
-    fstar_cache.mkdir(parents=True, exist_ok=True)
-
     # Fail-closed if an ambient compile_commands.json / compile_flags.txt exists in src_path's
     # ancestor directories, because PAL's CompilationDatabase::autoDetectFromSource would
     # silently override flags. Otherwise pass src_path directly to preserve exact #include <...> / "..." order.
@@ -1168,6 +1810,13 @@ def run_pal_and_fstar(
             return False, f"ambient compilation database in {anc} prevents deterministic PAL verification"
 
     with tempfile.TemporaryDirectory(prefix="pgs_verify_") as td:
+        if use_cache:
+            cache_root.mkdir(parents=True, exist_ok=True)
+            fstar_cache = cache_root / "fstar_cache"
+            fstar_cache.mkdir(parents=True, exist_ok=True)
+        else:
+            fstar_cache = Path(td) / "fstar_cache"
+            fstar_cache.mkdir(parents=True, exist_ok=True)
         pulse_dir = Path(td) / "pulse"
         pulse_dir.mkdir()
         pal_cmd = [
@@ -1215,26 +1864,49 @@ def run_pal_and_fstar(
         if pal_res.returncode != 0:
             return False, f"pal failed: {(pal_res.stderr or pal_res.stdout).strip()[:400]}"
 
-        # Audit all transitively referenced generated .fst files for assume / admit.
-        checked_mods: Set[str] = set()
-        queue: List[str] = []
-        for fn in func_names:
-            queue.append(f"Func_{fn}")
-            queue.append(f"FuncImpl_{fn}")
+        # Audit all transitively referenced generated .fst and .fsti modules for assume / admit.
+        # Whenever `Func_<X>`, `FuncImpl_<X>`, or `FuncSpec_<X>` is referenced, check ALL
+        # corresponding files (`Func_<X>.fst`, `Func_<X>.fsti`, `FuncImpl_<X>.fst`,
+        # `FuncSpec_<X>.fst`) so an `open Func_ext` interface import cannot hide `assume`
+        # in `FuncImpl_ext.fst`, while unrelated TU functions (e.g. `FuncImpl_main.fst`)
+        # are not falsely flagged.
+        checked_files: Set[str] = set()
+        queue: List[str] = [f"Func_{fn}" for fn in func_names] + [f"FuncImpl_{fn}" for fn in func_names]
+        queued_mods: Set[str] = set(queue)
         while queue:
-            mod = queue.pop()
-            if mod in checked_mods:
-                continue
-            checked_mods.add(mod)
-            fst = pulse_dir / f"{mod}.fst"
-            if not fst.exists():
-                continue
-            txt = fst.read_text(encoding="utf-8", errors="replace")
-            if re.search(r"\badmit\b|\bassume\s*\(", txt):
-                return False, f"referenced module {fst.name} contains assume/admit"
-            for dep in re.findall(r"\b(Func(?:Impl|Spec)?_[A-Za-z0-9_]+)\b", txt):
-                if dep not in checked_mods:
-                    queue.append(dep)
+            mod_name = queue.pop()
+            # Expand Func_<X> / FuncImpl_<X> / FuncSpec_<X> to all sibling files
+            m_fn = re.match(r"^Func(?:Impl|Spec)?_(.+)$", mod_name)
+            if m_fn:
+                stem = m_fn.group(1)
+                candidates_files = [
+                    pulse_dir / f"Func_{stem}.fst",
+                    pulse_dir / f"Func_{stem}.fsti",
+                    pulse_dir / f"FuncImpl_{stem}.fst",
+                    pulse_dir / f"FuncImpl_{stem}.fsti",
+                    pulse_dir / f"FuncSpec_{stem}.fst",
+                    pulse_dir / f"FuncSpec_{stem}.fsti",
+                ]
+            else:
+                candidates_files = [
+                    pulse_dir / f"{mod_name}.fst",
+                    pulse_dir / f"{mod_name}.fsti",
+                ]
+            for fst in candidates_files:
+                if fst.name in checked_files or not fst.exists():
+                    continue
+                checked_files.add(fst.name)
+                txt = fst.read_text(encoding="utf-8", errors="replace")
+                stripped = _strip_fstar_comments(txt)
+                if re.search(r"\b(?:admit|admitP|assume|magic|unsafe_coerce)\b", stripped):
+                    return False, f"referenced module {fst.name} contains assume/admit"
+                for dep_mod in re.findall(
+                    r"\b((?:Func(?:Impl|Spec)?|Struct|Global|Let|Type)_[A-Za-z0-9_]+)\b",
+                    stripped,
+                ):
+                    if dep_mod not in queued_mods:
+                        queued_mods.add(dep_mod)
+                        queue.append(dep_mod)
 
         # Verify each target function module with F* --report_assumes error
         for fn in func_names:
@@ -1685,6 +2357,8 @@ def verify_file(
     verify_record_layouts = dump_record_layouts(
         real_path, extra_flags, target_flags=t_flags, isysroot=isysroot, with_c2pulse=True
     )
+    ann_map = _index_annotate_attrs(ast, real_path, file_bytes_cache)
+    typedef_index, record_index = _index_ast_types(ast)
 
     reachable_fn_names: Set[str] = (
         _collect_reachable_functions(ast, real_path, ast_files=ast_files) if verify_header_dirs else set()
@@ -1868,10 +2542,19 @@ def verify_file(
             mark_unverified("indirect_call")
             continue
 
+        # Allowlist-audit ALL PAL annotations (function, params, body, referenced typedefs & structs/fields).
+        req_exprs = extract_balanced_macro_calls(sig_text, "_requires")
+        ann_ok, ann_err, param_anns, has_ast_pal = audit_function_pal_annotations(
+            decl, req_exprs, ann_map, typedef_index, record_index
+        )
+        if not ann_ok:
+            mark_unverified(ann_err or "unsupported_pal_annotation")
+            continue
+
         # Check if function has any PAL annotations
-        has_pal_ann = bool(
+        has_pal_ann = has_ast_pal or bool(
             re.search(
-                r"\b(_requires|_ensures|_array|_arrayptr|_invariant|_pure|_total|_out|_nullable)\b",
+                r"\b(_requires|_ensures|_array|_arrayptr|_invariant|_pure|_total|_nullable|_mutable)\b",
                 fn_text,
             )
         )
@@ -1879,7 +2562,17 @@ def verify_file(
             mark_unverified("no_pal_annotations")
             continue
 
-        # Extract parameters
+        # Reject non-scalar/non-pointer return types (e.g., large struct-by-value returns
+        # that add an LLVM sret parameter and shift arg_size() vs param_count).
+        fn_type_qt = decl.get("type", {}).get("qualType", "")
+        ret_qt = fn_type_qt.split("(", 1)[0].strip() if "(" in fn_type_qt else ""
+        ret_base = strip_qualifiers(ret_qt)
+        if ret_base and ret_base != "void" and ret_base not in SCALAR_TYPES:
+            if not ("*" in ret_qt and "(" not in ret_qt):
+                mark_unverified(f"unsupported_return_type:{ret_qt}")
+                continue
+
+        # Extract parameters using AST ParmVarDecl annotations (never signature-wide regex!)
         params: List[Dict[str, Any]] = []
         param_by_name: Dict[str, Dict[str, Any]] = {}
         param_err: Optional[str] = None
@@ -1892,16 +2585,15 @@ def verify_file(
             dt = t_obj.get("desugaredQualType", qt)
             ptr_info = parse_pointer_type(qt, dt, record_layouts)
 
-            # Check param-level PAL annotations in signature around parameter name
+            p_ann_set = param_anns.get(idx, set())
             p_is_array = bool(
-                re.search(r"\b(_array|_arrayptr)\b[^,)]*\b" + re.escape(pname) + r"\b", sig_text)
+                ("pal-array" in p_ann_set)
+                or ("pal-arrayptr" in p_ann_set)
+                or ("[" in qt)
+                or ("[" in dt)
             )
-            p_is_nullable = bool(
-                re.search(r"\b_nullable\b[^,)]*\b" + re.escape(pname) + r"\b", sig_text)
-            )
-            p_is_mutable = bool(
-                re.search(r"\b_mutable\b[^,)]*\b" + re.escape(pname) + r"\b", sig_text)
-            )
+            p_is_nullable = "pal-nullable" in p_ann_set
+            p_is_mutable = "pal-mutable" in p_ann_set
 
             p_entry: Dict[str, Any] = {
                 "index": idx,
@@ -1933,6 +2625,9 @@ def verify_file(
                 param_err = f"unsupported_pointer_type:{pname}:{qt}"
                 break
             else:
+                if p_ann_set:
+                    param_err = f"pointer_annotation_on_scalar:{pname}:{','.join(sorted(p_ann_set))}"
+                    break
                 bounds = int_type_bounds(qt, dt)
                 if bounds is None:
                     param_err = f"unsupported_param_type:{pname}:{qt}"
@@ -1946,17 +2641,6 @@ def verify_file(
 
         if param_err:
             mark_unverified(param_err)
-            continue
-
-        # Fail-closed check: count AnnotateAttr on the FunctionDecl vs extracted _requires/_ensures
-        # so macro-hidden _requires cannot silently disappear!
-        req_exprs = extract_balanced_macro_calls(sig_text, "_requires")
-        ens_exprs = extract_balanced_macro_calls(sig_text, "_ensures")
-        fn_annotate_count = sum(1 for c in inner if c.get("kind") == "AnnotateAttr")
-        if fn_annotate_count > len(req_exprs) + len(ens_exprs) + len(
-            re.findall(r"\b(_pure|_total|_rec|_decreases|_refine\w*)\b", sig_text)
-        ):
-            mark_unverified("macro_hidden_function_annotations")
             continue
 
         # Support MULTIPLE length constraints per array parameter (never overwrite!)
@@ -2001,10 +2685,9 @@ def verify_file(
                         "is_write": not f_is_const,
                         "allow_null_when_empty": True,
                     }
-                    cval = parse_int_const(rhs_tok)
-                    if cval is not None and cval >= 0:
-                        mc["len_kind"] = "const"
-                        mc["len_const"] = cval
+                    if rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"]:
+                        mc["len_kind"] = "param"
+                        mc["len_param"] = param_by_name[rhs_tok]["index"]
                     elif "->" in rhs_tok:
                         lb_name, lf_name = rhs_tok.split("->", 1)
                         if lb_name not in param_by_name or not param_by_name[lb_name].get("struct_name"):
@@ -2027,29 +2710,37 @@ def verify_file(
                         mc["len_field_offset"] = lf_info["offset"]
                         mc["len_field_bits"] = lbits
                         mc["len_field_signed"] = lbounds[2]
-                    elif rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"]:
-                        mc["len_kind"] = "param"
-                        mc["len_param"] = param_by_name[rhs_tok]["index"]
                     else:
-                        req_err = f"unsupported_member_len_rhs:{conj}"
-                        break
+                        cval = parse_int_const(rhs_tok)
+                        if cval is not None and 0 <= cval <= CERT_INT64_MAX:
+                            mc["len_kind"] = "const"
+                            mc["len_const"] = cval
+                        else:
+                            req_err = f"unsupported_member_len_rhs:{conj}"
+                            break
                     member_regions.append(mc)
                     continue
 
                 # Pattern 1a: linear scaled length: p._length >= K * N  or  p._length >= N * K
                 m_lin = re.match(
-                    r"^([A-Za-z_]\w*)\._length\s*(>=|==)\s*(?:(\d+)\s*\*\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*\*\s*(\d+))$",
+                    r"^([A-Za-z_]\w*)\._length\s*(>=|==)\s*(?:(0[xXbB][0-9a-fA-F]+|\d+[uUlL]*)\s*\*\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*\*\s*(0[xXbB][0-9a-fA-F]+|\d+[uUlL]*))$",
                     conj,
                 )
                 if m_lin:
                     arr_name = m_lin.group(1)
                     k_str = m_lin.group(3) or m_lin.group(6)
                     v_name = m_lin.group(4) or m_lin.group(5)
-                    k_val = int(k_str, 10)
+                    k_val = parse_int_const(k_str)
                     if arr_name not in param_by_name or not param_by_name[arr_name]["is_pointer"]:
                         req_err = f"unknown_array_in_requires:{conj}"
                         break
-                    if k_val <= 0 or v_name not in param_by_name or param_by_name[v_name]["is_pointer"]:
+                    if (
+                        k_val is None
+                        or k_val <= 0
+                        or k_val > CERT_INT64_MAX
+                        or v_name not in param_by_name
+                        or param_by_name[v_name]["is_pointer"]
+                    ):
                         req_err = f"unsupported_linear_length:{conj}"
                         break
                     array_len_map.setdefault(arr_name, []).append(
@@ -2072,16 +2763,17 @@ def verify_file(
                     if arr_name not in param_by_name or not param_by_name[arr_name]["is_pointer"]:
                         req_err = f"unknown_array_in_requires:{conj}"
                         break
-                    cval = parse_int_const(rhs_tok)
-                    if cval is not None and cval >= 0:
-                        array_len_map.setdefault(arr_name, []).append(("const", cval, 1))
-                    elif rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"]:
+                    if rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"]:
                         array_len_map.setdefault(arr_name, []).append(
                             ("param", param_by_name[rhs_tok]["index"], 1)
                         )
                     else:
-                        req_err = f"unsupported_length_expr:{conj}"
-                        break
+                        cval = parse_int_const(rhs_tok)
+                        if cval is not None and 0 <= cval <= CERT_INT64_MAX:
+                            array_len_map.setdefault(arr_name, []).append(("const", cval, 1))
+                        else:
+                            req_err = f"unsupported_length_expr:{conj}"
+                            break
                     continue
 
                 # Pattern 2: scalar comparison: A op B
@@ -2090,26 +2782,9 @@ def verify_file(
                 )
                 if m_cmp:
                     lhs_tok, op, rhs_tok = m_cmp.group(1), m_cmp.group(2), m_cmp.group(3)
-                    lhs_c = parse_int_const(lhs_tok)
-                    rhs_c = parse_int_const(rhs_tok)
                     if lhs_tok in param_by_name and not param_by_name[lhs_tok]["is_pointer"]:
                         lp = param_by_name[lhs_tok]
-                        if rhs_c is not None:
-                            if not (lp["min_val"] <= rhs_c <= lp["max_val"]):
-                                req_err = f"const_out_of_type_range:{conj}"
-                                break
-                            scalar_preconds.append(
-                                {
-                                    "lhs_param": lp["index"],
-                                    "op": to_icmp_op(op, lp["is_signed"]),
-                                    "rhs_kind": "const",
-                                    "rhs_const": rhs_c,
-                                    "rhs_param": -1,
-                                    "text": conj,
-                                }
-                            )
-                            continue
-                        elif rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"]:
+                        if rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"]:
                             rp = param_by_name[rhs_tok]
                             if lp["is_signed"] != rp["is_signed"]:
                                 req_err = f"mixed_signedness_cmp:{conj}"
@@ -2125,22 +2800,46 @@ def verify_file(
                                 }
                             )
                             continue
-                    elif rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"] and lhs_c is not None:
-                        rp = param_by_name[rhs_tok]
-                        if not (rp["min_val"] <= lhs_c <= rp["max_val"]):
-                            req_err = f"const_out_of_type_range:{conj}"
-                            break
-                        scalar_preconds.append(
-                            {
-                                "lhs_param": rp["index"],
-                                "op": to_icmp_op(invert_op(op), rp["is_signed"]),
-                                "rhs_kind": "const",
-                                "rhs_const": lhs_c,
-                                "rhs_param": -1,
-                                "text": conj,
-                            }
-                        )
-                        continue
+                        rhs_c = parse_int_const(rhs_tok)
+                        if rhs_c is not None:
+                            if not (lp["min_val"] <= rhs_c <= lp["max_val"]):
+                                req_err = f"const_out_of_type_range:{conj}"
+                                break
+                            if not (CERT_INT64_MIN <= rhs_c <= CERT_INT64_MAX):
+                                req_err = f"const_exceeds_cert_int64_limit:{conj}"
+                                break
+                            scalar_preconds.append(
+                                {
+                                    "lhs_param": lp["index"],
+                                    "op": to_icmp_op(op, lp["is_signed"]),
+                                    "rhs_kind": "const",
+                                    "rhs_const": rhs_c,
+                                    "rhs_param": -1,
+                                    "text": conj,
+                                }
+                            )
+                            continue
+                    elif rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"]:
+                        lhs_c = parse_int_const(lhs_tok)
+                        if lhs_c is not None:
+                            rp = param_by_name[rhs_tok]
+                            if not (rp["min_val"] <= lhs_c <= rp["max_val"]):
+                                req_err = f"const_out_of_type_range:{conj}"
+                                break
+                            if not (CERT_INT64_MIN <= lhs_c <= CERT_INT64_MAX):
+                                req_err = f"const_exceeds_cert_int64_limit:{conj}"
+                                break
+                            scalar_preconds.append(
+                                {
+                                    "lhs_param": rp["index"],
+                                    "op": to_icmp_op(invert_op(op), rp["is_signed"]),
+                                    "rhs_kind": "const",
+                                    "rhs_const": lhs_c,
+                                    "rhs_param": -1,
+                                    "text": conj,
+                                }
+                            )
+                            continue
 
                 # Anything else (quantifiers, array element reads, compound arithmetic) -> fail-closed!
                 req_err = f"untranslatable_requires:{conj}"
@@ -2150,6 +2849,16 @@ def verify_file(
 
         if req_err:
             mark_unverified(req_err)
+            continue
+
+        # Fail-closed audit of struct parameters: reject any unchecked pointer fields
+        # (including nested structs), unions, bitfields, flexible array members, and
+        # nullable structs with member_regions.
+        struct_field_err = audit_struct_fields_for_params(
+            params, array_len_map, member_regions, record_index, typedef_index, record_layouts
+        )
+        if struct_field_err:
+            mark_unverified(struct_field_err)
             continue
 
         # Build region descriptors for every pointer parameter (one per length bound!)
@@ -2175,6 +2884,7 @@ def verify_file(
                             "align": p["align"],
                             "is_write": p["is_write"],
                             "allow_null_when_empty": True,
+                            "allow_null": p["is_nullable"],
                         }
                     )
             else:
@@ -2189,6 +2899,7 @@ def verify_file(
                         "align": p["align"],
                         "is_write": p["is_write"],
                         "allow_null_when_empty": p["is_nullable"],
+                        "allow_null": p["is_nullable"],
                     }
                 )
 
@@ -2217,30 +2928,25 @@ def verify_file(
 
     # Second pass: compute transitive closure of same-file candidate callees
     # and verify each candidate with PAL + F*.
-    # If a candidate calls a non-candidate external function, PAL will emit an assume,
-    # which run_pal_and_fstar explicitly rejects (fail-closed!).
     deferred_cache_writes: List[Tuple[Path, str]] = []
     for fn_name, meta in candidates.items():
-        closure: Set[str] = set()
-        unverified_callees: Set[str] = set()
-        stack = [fn_name]
-        while stack:
-            cur = stack.pop()
-            if cur in closure:
-                continue
-            closure.add(cur)
-            if cur in candidates:
-                for callee in candidates[cur]["direct_callees"]:
-                    if callee in candidates:
-                        if callee not in closure:
-                            stack.append(callee)
-                    elif callee in all_defined_fn_names:
-                        unverified_callees.add(callee)
+        closure, unverified_callees, undefined_external_callees = audit_direct_callees(
+            fn_name, candidates, all_defined_fn_names
+        )
 
         # Fail-closed if a caller transitively calls any in-TU non-candidate / rejected /
         # out-of-scope callee (prevents bypassing #ifdef C2PULSE, -std=, or scope checks).
         if unverified_callees:
             reason = f"calls_unverified_callee:{','.join(sorted(unverified_callees))}"
+            results[fn_name] = {"status": "unverified", "reason": reason}
+            if verbose:
+                print(f"  [UNVERIFIED] {fn_name}: {reason}", file=sys.stderr)
+            continue
+
+        # Fail-closed if a caller transitively calls any undefined external function not in
+        # ALLOWED_EXTERNAL_CALLEES (prevents relying on unverified external contracts/assumes).
+        if undefined_external_callees:
+            reason = f"calls_undefined_external_callee:{','.join(sorted(undefined_external_callees))}"
             results[fn_name] = {"status": "unverified", "reason": reason}
             if verbose:
                 print(f"  [UNVERIFIED] {fn_name}: {reason}", file=sys.stderr)
@@ -2473,7 +3179,7 @@ def main() -> int:
 
     cache_root = Path(args.cache_dir).resolve()
     cert: Dict[str, Any] = {
-        "schema_version": 3,
+        "schema_version": 4,
         "verifier": "pgs-verify",
         "files": {},
     }

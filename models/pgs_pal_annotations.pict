@@ -1,0 +1,13 @@
+# PGS PAL annotation allowlist & placement PICT model
+# Every (Annotation, Location) pair must be either runtime-checked/safe-proof-only or rejected (unverified).
+Annotation: requires, ensures, pure, total, array, nullable, mutable, refine, refines, refine_always, refine_uninit, refine_value, out, consumes, cursor, plain, core_ref, ghost_arg, overlay, owning, pal_admit, pal_ignore, pal_overread, block_storage, opaque_to_smt, memset_zero, pointer_view
+Location: Function, Param, Typedef, StructField, Body
+TypeShape: Scalar, Pointer, StructWithPtr
+
+# Annotations that only syntactically attach to specific positions or are tested across all relevant positions
+IF [Annotation] IN {"overlay", "owning"} THEN [Location] = "StructField";
+IF [Annotation] IN {"requires", "ensures", "pure", "total", "opaque_to_smt", "memset_zero"} THEN [Location] = "Function";
+IF [Annotation] IN {"array", "nullable", "mutable", "out", "consumes", "cursor", "plain", "core_ref", "ghost_arg", "pointer_view"} THEN [Location] IN {"Param", "Typedef", "StructField"};
+IF [Annotation] IN {"pal_admit", "pal_ignore", "pal_overread"} THEN [Location] IN {"Function", "Body"};
+IF [Annotation] = "block_storage" THEN [Location] = "Body";
+IF [Annotation] IN {"refine", "refines", "refine_always", "refine_uninit", "refine_value"} THEN [Location] IN {"Function", "Param", "Typedef", "StructField"};

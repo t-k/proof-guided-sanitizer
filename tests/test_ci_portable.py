@@ -128,7 +128,7 @@ def main() -> int:
         src_sha = hashlib.sha256(kern_c.read_bytes()).hexdigest()
         tu_sha = compute_tu_sha256(kern_c)
         cert_obj = {
-            "schema_version": 3,
+            "schema_version": 4,
             "verifier": "ci-portable",
             "files": {
                 str(kern_c.resolve()): {
@@ -421,7 +421,7 @@ def main() -> int:
                 w_sha = hashlib.sha256(src_c.read_bytes()).hexdigest()
                 w_tu = compute_tu_sha256(src_c, abi_flags=abi_only, pp_flags=pp_only)
                 w_cert = {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "verifier": "ci-portable",
                     "files": {
                         str(src_c.resolve()): {
@@ -480,7 +480,7 @@ def main() -> int:
         bad_cert = werr_dir / "bad.cert.json"
         bad_cert.write_text(
             json.dumps({
-                "schema_version": 3,
+                "schema_version": 4,
                 "verifier": "ci-portable",
                 "files": {
                     str(bad_c.resolve()): {
@@ -515,7 +515,7 @@ def main() -> int:
         link_cert = werr_dir / "link.cert.json"
         link_cert.write_text(
             json.dumps({
-                "schema_version": 3,
+                "schema_version": 4,
                 "verifier": "ci-portable",
                 "files": {
                     str(link_c.resolve()): {
@@ -558,7 +558,7 @@ def main() -> int:
 
         # Ensure outdated schema_version 2 certificate is rejected with a clear regeneration diagnostic
         old_cert = werr_dir / "old_v2.cert.json"
-        old_cert.write_text(cert_txt.replace('"schema_version": 3', '"schema_version": 2'), encoding="utf-8")
+        old_cert.write_text(cert_txt.replace('"schema_version": 4', '"schema_version": 2'), encoding="utf-8")
         r_v2 = run([PGS_CC, f"--pgs-cert={old_cert}", "--pgs-strict", "-c", str(kern_c), "-o", str(werr_dir / "v2.o")])
         assert r_v2.returncode != 0 and "outdated certificate schema_version 2" in r_v2.stderr and "regenerate with pgs-verify" in r_v2.stderr, (
             f"Expected clear v2 regeneration error, got rc={r_v2.returncode}:\n{r_v2.stderr}"
@@ -591,7 +591,7 @@ def main() -> int:
         use_inc_cert = werr_dir / "use_inc.cert.json"
         use_inc_cert.write_text(
             json.dumps({
-                "schema_version": 3,
+                "schema_version": 4,
                 "verifier": "ci-portable",
                 "files": {
                     str(use_inc_c.resolve()): {
@@ -626,7 +626,7 @@ def main() -> int:
         abi_cert = werr_dir / "abi_order.cert.json"
         abi_cert.write_text(
             json.dumps({
-                "schema_version": 3,
+                "schema_version": 4,
                 "verifier": "ci-portable",
                 "files": {
                     str(abi_c.resolve()): {
@@ -663,7 +663,7 @@ def main() -> int:
         uni_cert = werr_dir / "uni.cert.json"
         uni_cert.write_text(
             json.dumps({
-                "schema_version": 3,
+                "schema_version": 4,
                 "verifier": "ci-portable",
                 "files": {
                     str(uni_c.resolve()): {
@@ -1053,7 +1053,7 @@ def main() -> int:
 
         surr_cert = vf_dir / "surrogate_cert.json"
         surr_cert.write_text(
-            '{"schema_version": 3, "verifier": "test", "files": {'
+            '{"schema_version": 4, "verifier": "test", "files": {'
             f'"{vf_c.resolve()}": {{"sha256": "{hashlib.sha256(vf_c.read_bytes()).hexdigest()}", '
             '"tu_sha256": "' + ("0" * 64) + '", '
             '"pp_flags": ["-DBAD=\\ud800"], "abi_flags": [], "functions": {}}}}',
@@ -1286,7 +1286,7 @@ def main() -> int:
         mc_cert = mc_dir / "mc.cert.json"
         mc_cert.write_text(
             json.dumps({
-                "schema_version": 3,
+                "schema_version": 4,
                 "verifier": "ci-portable",
                 "files": {
                     str(mc_a.resolve()): {
@@ -1609,7 +1609,7 @@ def main() -> int:
         }
         hdr_cert_path.write_text(
             json.dumps({
-                "schema_version": 3,
+                "schema_version": 4,
                 "verifier": "ci-portable",
                 "files": {
                     str(hdr_main_c.resolve()): {
@@ -1654,7 +1654,7 @@ def main() -> int:
         no_ms_cert = hdr_base / "hdr_no_ms.cert.json"
         no_ms_cert.write_text(
             json.dumps({
-                "schema_version": 3,
+                "schema_version": 4,
                 "verifier": "ci-portable",
                 "files": {
                     str(hdr_main_c.resolve()): {
@@ -1687,6 +1687,472 @@ def main() -> int:
             f"expected ASan to catch OOB when memory_safety is not proven: {r_noms_oob.returncode}\n{r_noms_oob.stderr}"
         )
         print(f"[PASS] header static inline PAL PICT matrix ({len(hdr_pict_rows)} cases), CLI validation, AlwaysInline ASan elision, and non-memory_safety ASan preservation verified")
+
+        # 14. parse_int_const octal / binary / hex / invalid octal unit tests
+        assert pv.parse_int_const("010") == 8
+        assert pv.parse_int_const("-010") == -8
+        assert pv.parse_int_const("0") == 0
+        assert pv.parse_int_const("00") == 0
+        assert pv.parse_int_const("08") is None
+        assert pv.parse_int_const("09") is None
+        assert pv.parse_int_const("0b1010") == 10
+        assert pv.parse_int_const("0x20U") == 32
+        assert pv.parse_int_const("10uLu") is None
+        assert pv.parse_int_const("SIZE_MAX") == (1 << 64) - 1
+        print("[PASS] parse_int_const octal/binary/hex/invalid-octal/suffix checks verified")
+
+        # 15. schema_version 1/3 rejection & strict per-function / malformed cert checks
+        for old_v in (1, 3):
+            old_v_cert = td_path / f"v{old_v}.cert.json"
+            old_v_cert.write_text(cert_txt.replace('"schema_version": 4', f'"schema_version": {old_v}'), encoding="utf-8")
+            r_ov = run([PGS_CC, f"--pgs-cert={old_v_cert}", "--pgs-strict", "-c", str(kern_c), "-o", str(td_path / f"v{old_v}.o")])
+            assert r_ov.returncode != 0 and f"outdated certificate schema_version {old_v}" in r_ov.stderr, r_ov.stderr
+
+        # Malformed status / >UINT32_MAX param_count must fail closed in strict mode
+        for label_mf, mutator in (
+            ("missing_status", lambda f: f.pop("status", None)),
+            ("unknown_status", lambda f: f.__setitem__("status", "maybe")),
+            ("huge_param_count", lambda f: f.__setitem__("param_count", 4294967299)),
+        ):
+            mf_data = json.loads(cert_txt)
+            mutator(mf_data["files"][str(kern_c.resolve())]["functions"]["add_one_u16"])
+            mf_cert = td_path / f"mf_{label_mf}.cert.json"
+            mf_cert.write_text(json.dumps(mf_data), encoding="utf-8")
+            r_mf = run([PGS_CC, f"--pgs-cert={mf_cert}", "--pgs-strict", "-O2", "-c", str(kern_c), "-o", str(td_path / f"mf_{label_mf}.o")])
+            assert r_mf.returncode != 0, f"expected strict failure for {label_mf}"
+
+        bad_shape_cert_data = json.loads(cert_txt)
+        bad_shape_cert_data["files"][str(kern_c.resolve())]["functions"]["add_one_u16"]["param_count"] = 99
+        bad_shape_cert = td_path / "bad_shape.cert.json"
+        bad_shape_cert.write_text(json.dumps(bad_shape_cert_data), encoding="utf-8")
+        r_bs_strict = run([
+            PGS_CC, f"--pgs-cert={bad_shape_cert}", "--pgs-strict", "-O2",
+            "-c", str(kern_c), "-o", str(td_path / "bs_s.o"),
+        ])
+        assert r_bs_strict.returncode != 0 and "certificate validation failed" in r_bs_strict.stderr, r_bs_strict.stderr
+        r_bs_fb = run([
+            PGS_CC, f"--pgs-cert={bad_shape_cert}", "-O2",
+            "-c", str(kern_c), "-o", str(td_path / "bs_fb.o"),
+        ])
+        assert r_bs_fb.returncode == 0 and "PGS warning: certificate validation failed" in r_bs_fb.stderr, r_bs_fb.stderr
+        print("[PASS] schema_version 1 rejection and strict per-function validateWrapperInputs enforcement verified")
+
+        # 16. PICT 2-way matrix for --pgs-strict x CertState x BuildMode x StatsMode (24 rows)
+        sm_dir = td_path / "strict_matrix"
+        sm_dir.mkdir()
+        sm_pict_path = REPO / "build" / "pict" / "pgs_strict_matrix.tsv"
+        sm_seed_path = REPO / "models" / "pgs_strict_matrix.seed.tsv"
+        sm_src = sm_pict_path if sm_pict_path.exists() else sm_seed_path
+        sm_lines = [ln.split("\t") for ln in sm_src.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        sm_keys = sm_lines[0]
+        sm_rows = [dict(zip(sm_keys, vals)) for vals in sm_lines[1:]]
+        assert len(sm_rows) >= 11, len(sm_rows)
+
+        sm_kern_c = sm_dir / "sm_kern.c"
+        sm_kern_c.write_text(
+            "#include <stddef.h>\n#include <stdint.h>\n"
+            "int32_t sm_id(int32_t x) { return x; }\n",
+            encoding="utf-8",
+        )
+        sm_main_c = sm_dir / "sm_main.c"
+        sm_main_c.write_text(
+            "#include <stdint.h>\nextern int32_t sm_id(int32_t x);\nint main(void) { return sm_id(0); }\n",
+            encoding="utf-8",
+        )
+        sm_other_c = sm_dir / "sm_other.c"
+        sm_other_c.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        sm_cpp = sm_dir / "sm_main.cpp"
+        sm_cpp.write_text(
+            '#include <stdint.h>\nextern "C" int32_t sm_id(int32_t x);\nint main() { return sm_id(0); }\n',
+            encoding="utf-8",
+        )
+        sm_kern_o = sm_dir / "sm_kern_pre.o"
+        sm_main_o = sm_dir / "sm_main_pre.o"
+        assert run([PGS_CC, "-O2", "-c", str(sm_kern_c), "-o", str(sm_kern_o)]).returncode == 0
+        assert run([PGS_CC, "-O2", "-c", str(sm_main_c), "-o", str(sm_main_o)]).returncode == 0
+
+        sm_tu_sha = compute_tu_sha256(sm_kern_c, [])
+        sm_valid_cert = sm_dir / "valid.cert.json"
+        sm_valid_cert.write_text(json.dumps({
+            "schema_version": 4,
+            "verifier": "ci-portable",
+            "files": {
+                str(sm_kern_c.resolve()): {
+                    "sha256": hashlib.sha256(sm_kern_c.read_bytes()).hexdigest(),
+                    "tu_sha256": sm_tu_sha,
+                    "functions": {
+                        "sm_id": {
+                            "status": "verified",
+                            "param_count": 1,
+                            "proven_classes": ["memory_safety", "arithmetic_ub"],
+                            "regions": [],
+                            "member_regions": [],
+                            "disjoint_pairs": [],
+                            "scalar_preconds": [],
+                        }
+                    },
+                }
+            },
+        }), encoding="utf-8")
+        sm_corrupt_cert = sm_dir / "corrupt.cert.json"
+        sm_corrupt_cert.write_text("{not valid json", encoding="utf-8")
+        sm_v1_cert = sm_dir / "v1.cert.json"
+        sm_v1_cert.write_text(sm_valid_cert.read_text().replace('"schema_version": 4', '"schema_version": 1'), encoding="utf-8")
+        sm_missing_cert = sm_dir / "does_not_exist.cert.json"
+
+        for ridx, row in enumerate(sm_rows):
+            cstate = row["CertState"]
+            bmode = row["BuildMode"]
+            smode = row["StrictMode"]
+            stmode = row["StatsMode"]
+
+            tool = PGS_CXX if bmode == "MixedCxx" else PGS_CC
+            cmd = [tool]
+            if cstate == "Valid":
+                cmd.append(f"--pgs-cert={sm_valid_cert}")
+            elif cstate == "MissingFile":
+                cmd.append(f"--pgs-cert={sm_missing_cert}")
+            elif cstate == "CorruptJson":
+                cmd.append(f"--pgs-cert={sm_corrupt_cert}")
+            elif cstate == "SchemaV1":
+                cmd.append(f"--pgs-cert={sm_v1_cert}")
+            elif cstate == "NotInCert":
+                cmd.append(f"--pgs-cert={sm_valid_cert}")
+
+            if smode == "Strict":
+                cmd.append("--pgs-strict")
+            st_out = sm_dir / f"sm_stats_{ridx}.json"
+            if stmode == "WithStats":
+                st_out.write_text(json.dumps({"verified_functions": 77, "complete": True}), encoding="utf-8")
+                cmd.append(f"--pgs-stats={st_out}")
+
+            out_target = sm_dir / f"sm_out_{ridx}"
+            if bmode == "CompileOnly":
+                src = sm_other_c if cstate == "NotInCert" else sm_kern_c
+                cmd += ["-O2", "-c", str(src), "-o", str(out_target) + ".o"]
+            elif bmode == "CompileLink":
+                if cstate == "NotInCert":
+                    cmd += ["-O2", str(sm_other_c), "-o", str(out_target)]
+                else:
+                    cmd += ["-O2", str(sm_kern_c), str(sm_main_c), "-o", str(out_target)]
+            elif bmode == "MixedCxx":
+                if cstate == "NotInCert":
+                    cmd += ["-O2", str(sm_other_c), "-o", str(out_target)]
+                else:
+                    cmd += ["-O2", str(sm_kern_c), str(sm_cpp), "-o", str(out_target)]
+            else:  # ObjectLink
+                cmd += [str(sm_kern_o), str(sm_main_o), "-o", str(out_target)]
+
+            res_sm = run(cmd)
+            expect_ok = (smode == "Fallback") or (cstate == "Valid") or (bmode == "ObjectLink" and cstate == "None")
+            if expect_ok:
+                assert res_sm.returncode == 0, f"strict_matrix row {ridx} {row} failed:\n{res_sm.stderr}"
+                if stmode == "WithStats":
+                    sd = json.loads(st_out.read_text(encoding="utf-8"))
+                    if cstate == "Valid":
+                        assert sd["complete"] is True, (row, sd)
+                    else:
+                        assert sd["verified_functions"] == 0, (row, sd)
+            else:
+                assert res_sm.returncode != 0, f"strict_matrix row {ridx} {row} unexpectedly succeeded!"
+                if stmode == "WithStats":
+                    sd = json.loads(st_out.read_text(encoding="utf-8"))
+                    assert sd["complete"] is False, (row, sd)
+        print(f"[PASS] --pgs-strict PICT matrix ({len(sm_rows)} cases) verified across CertState x BuildMode x StrictMode x StatsMode")
+
+        # Regression (Opus M3): `pgs-cc --pgs-auto-verify --pgs-strict a.o b.o -o app` must succeed
+        r_av_obj = run([
+            PGS_CC, "--pgs-auto-verify", "--pgs-strict",
+            str(sm_kern_o), str(sm_main_o), "-o", str(sm_dir / "av_obj_app"),
+        ])
+        assert r_av_obj.returncode == 0, f"--pgs-auto-verify --pgs-strict object-only link failed:\n{r_av_obj.stderr}"
+
+        # Regression (Astra MF-2/MF-4/MF-5, Opus M1/M2/M4/S1/S2/S3, Helium R1/R2):
+        # typedef arrays, anonymous structs/members, struct shadowing, nullable len_base_param,
+        # octal linear scale, SIZE_MAX > INT64_MAX isolation, large struct return (sret), comment in annotate
+        adv_dir = td_path / "adv_soundness"
+        adv_dir.mkdir()
+        (adv_dir / "pal_adv.h").write_text(
+            "#pragma once\n#ifdef C2PULSE\n"
+            '#define _requires(p) __attribute__((annotate("pal-requires")))\n'
+            '#define _ensures(p) __attribute__((annotate("pal-ensures")))\n'
+            '#define _array __attribute__((annotate("pal-array")))\n'
+            '#define _nullable __attribute__((annotate("pal-nullable")))\n'
+            '#define _refine(p) __attribute__((annotate("pal-refine")))\n'
+            "#else\n"
+            "#define _requires(p)\n#define _ensures(p)\n#define _array\n#define _nullable\n#define _refine(p)\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        adv_c = adv_dir / "adv.c"
+        adv_c.write_text(
+            '#include <stddef.h>\n#include <stdint.h>\n#include "pal_adv.h"\n'
+            "typedef int32_t *iptr;\n"
+            "typedef struct ArrPtr { iptr ps[2]; size_t len; } ArrPtr;\n"
+            "size_t fn_arr_ptr(ArrPtr *b) _ensures(1) { return b->len; }\n"
+            "typedef struct InnerN { int32_t *q; } InnerN;\n"
+            "typedef struct ArrIn { InnerN inner[2]; size_t len; } ArrIn;\n"
+            "size_t fn_arr_in(ArrIn *b) _ensures(1) { return b->len; }\n"
+            "typedef struct AnonPtr { struct { int32_t *q; }; size_t len; } AnonPtr;\n"
+            "size_t fn_anon_ptr(AnonPtr *b) _ensures(1) { return b->len; }\n"
+            "typedef struct AnonRef { struct { _refine(this > 0) size_t n; }; size_t k; } AnonRef;\n"
+            "size_t fn_anon_ref(AnonRef *b) _ensures(1) { return b->k; }\n"
+            "typedef struct ShadowBox { int32_t *p; size_t len; } ShadowBox;\n"
+            "size_t fn_shadow(ShadowBox *b) _ensures(1) { return b->len; }\n"
+            "void shadow_helper(void) { struct ShadowBox { int32_t x; }; (void)sizeof(struct ShadowBox); }\n"
+            "typedef struct Meta { size_t len; } Meta;\n"
+            "typedef struct BufS { uint8_t *buf; } BufS;\n"
+            "void fn_null_meta(BufS *s, _nullable const Meta *m) _requires(s->buf._length >= m->len) _ensures(1) { (void)s; (void)m; }\n"
+            "void fn_oct_lin(_array uint8_t *dst, size_t n) _requires(dst._length >= 010 * n) _ensures(1) { (void)dst; (void)n; }\n"
+            "void fn_bad_oct(_array uint8_t *dst, size_t n) _requires(dst._length >= 08 * n) _ensures(1) { (void)dst; (void)n; }\n"
+            "size_t fn_size_max(size_t n) _requires(n <= SIZE_MAX) _ensures(1) { return n; }\n"
+            "typedef struct BigRet { uint64_t a, b, c, d; } BigRet;\n"
+            "BigRet fn_big_ret(uint64_t x) _ensures(1) { BigRet r = {x, x, x, x}; return r; }\n"
+            'int32_t fn_comment_ann(int32_t x __attribute__((annotate(/* "pal-nullable" */ "pal-refine")))) _ensures(1) { return x; }\n',
+            encoding="utf-8",
+        )
+        orig_pal_adv = pv.run_pal_and_fstar
+        pv.run_pal_and_fstar = lambda *a, **kw: (True, "mock-verified")
+        try:
+            adv_res = pv.verify_file(adv_c, [f"-I{adv_dir}"], adv_dir / "cache", False, use_cache=False)["functions"]
+        finally:
+            pv.run_pal_and_fstar = orig_pal_adv
+
+        for rej_fn in (
+            "fn_arr_ptr", "fn_arr_in", "fn_anon_ptr", "fn_anon_ref", "fn_shadow",
+            "fn_null_meta", "fn_bad_oct", "fn_size_max", "fn_big_ret", "fn_comment_ann",
+        ):
+            assert adv_res[rej_fn]["status"] == "unverified", (rej_fn, adv_res[rej_fn])
+        assert adv_res["fn_oct_lin"]["status"] == "verified" and adv_res["fn_oct_lin"]["regions"][0]["elem_size"] == 8, adv_res["fn_oct_lin"]
+        print("[PASS] advanced soundness regressions (typedef arrays, anon structs, shadowing, nullable len_base, octal 010*n, SIZE_MAX, sret, comment-in-annotate) verified")
+
+        # 17. PICT 2-way matrix for PAL annotation allowlist x placement (87 rows)
+        ann_dir = td_path / "pal_ann_matrix"
+        ann_dir.mkdir()
+        (ann_dir / "pal_full_stub.h").write_text(
+            "#pragma once\n"
+            "#ifdef C2PULSE\n"
+            '#define _requires(p) __attribute__((annotate("pal-requires")))\n'
+            '#define _ensures(p) __attribute__((annotate("pal-ensures")))\n'
+            '#define _pure __attribute__((annotate("pal-pure")))\n'
+            '#define _total __attribute__((annotate("pal-total")))\n'
+            '#define _array __attribute__((annotate("pal-array")))\n'
+            '#define _nullable __attribute__((annotate("pal-nullable")))\n'
+            '#define _mutable __attribute__((annotate("pal-mutable")))\n'
+            '#define _refine(p) __attribute__((annotate("pal-refine")))\n'
+            '#define _refines(p) __attribute__((annotate("pal-refines")))\n'
+            '#define _refine_always(p) __attribute__((annotate("pal-refine-always")))\n'
+            '#define _refine_uninit(p) __attribute__((annotate("pal-refine-uninit")))\n'
+            '#define _refine_value(b, p) __attribute__((annotate("pal-refine-value")))\n'
+            '#define _out __attribute__((annotate("pal-out")))\n'
+            '#define _consumes __attribute__((annotate("pal-consumes")))\n'
+            '#define _cursor __attribute__((annotate("pal-cursor")))\n'
+            '#define _plain __attribute__((annotate("pal-plain")))\n'
+            '#define _core_ref __attribute__((annotate("pal-core-ref")))\n'
+            '#define _ghost_arg(p) __attribute__((annotate("pal-ghost-arg")))\n'
+            '#define _overlay __attribute__((annotate("pal-overlay")))\n'
+            '#define _owning __attribute__((annotate("pal-owning")))\n'
+            '#define _pal_admit __attribute__((annotate("pal-admit")))\n'
+            '#define _pal_ignore __attribute__((annotate("pal-ignore")))\n'
+            '#define _pal_overread __attribute__((annotate("pal-overread")))\n'
+            '#define _block_storage __attribute__((annotate("pal-block-storage")))\n'
+            '#define _pulse_opaque_to_smt __attribute__((annotate("pal-opaque-to-smt")))\n'
+            '#define _memset_zero __attribute__((annotate("pal-memset-zero")))\n'
+            '#define _pointer_view __attribute__((annotate("pal-pointer-view")))\n'
+            "#else\n"
+            "#define _requires(p)\n#define _ensures(p)\n#define _pure\n#define _total\n"
+            "#define _array\n#define _nullable\n#define _mutable\n#define _refine(p)\n"
+            "#define _refines(p)\n#define _refine_always(p)\n#define _refine_uninit(p)\n"
+            "#define _refine_value(b, p)\n#define _out\n#define _consumes\n#define _cursor\n"
+            "#define _plain\n#define _core_ref\n#define _ghost_arg(p)\n#define _overlay\n"
+            "#define _owning\n#define _pal_admit\n#define _pal_ignore\n#define _pal_overread\n"
+            "#define _block_storage\n#define _pulse_opaque_to_smt\n#define _memset_zero\n"
+            "#define _pointer_view\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        ann_macro_map = {
+            "requires": "_requires(x >= 0)",
+            "ensures": "_ensures(1)",
+            "pure": "_pure",
+            "total": "_total",
+            "array": "_array",
+            "nullable": "_nullable",
+            "mutable": "_mutable",
+            "refine": "_refine(this >= 0)",
+            "refines": "_refines(this >= 0)",
+            "refine_always": "_refine_always(this >= 0)",
+            "refine_uninit": "_refine_uninit(this >= 0)",
+            "refine_value": "_refine_value(v, v >= 0)",
+            "out": "_out",
+            "consumes": "_consumes",
+            "cursor": "_cursor",
+            "plain": "_plain",
+            "core_ref": "_core_ref",
+            "ghost_arg": "_ghost_arg(0)",
+            "overlay": "_overlay",
+            "owning": "_owning",
+            "pal_admit": "_pal_admit",
+            "pal_ignore": "_pal_ignore",
+            "pal_overread": "_pal_overread",
+            "block_storage": "_block_storage",
+            "opaque_to_smt": "_pulse_opaque_to_smt",
+            "memset_zero": "_memset_zero",
+            "pointer_view": "_pointer_view",
+        }
+        ann_pict_path = REPO / "build" / "pict" / "pgs_pal_annotations.tsv"
+        ann_seed_path = REPO / "models" / "pgs_pal_annotations.seed.tsv"
+        ann_src = ann_pict_path if ann_pict_path.exists() else ann_seed_path
+        ann_lines = [ln.split("\t") for ln in ann_src.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        ann_keys = ann_lines[0]
+        ann_rows = [dict(zip(ann_keys, vals)) for vals in ann_lines[1:]]
+        assert len(ann_rows) >= 12, len(ann_rows)
+
+        # Build one TU with one function per PICT row and run verify_file with mocked PAL+F*
+        tu_lines = ['#include <stddef.h>\n#include <stdint.h>\n#include "pal_full_stub.h"\n']
+        expected_verified_rows = set()
+        for ridx, row in enumerate(ann_rows):
+            ann_k = row["Annotation"]
+            loc = row["Location"]
+            tshape = row["TypeShape"]
+            macro = ann_macro_map[ann_k]
+            fn = f"pict_ann_{ridx}"
+            if loc == "Function":
+                if tshape == "Scalar":
+                    tu_lines.append(f"int32_t {fn}(int32_t x) {macro} _ensures(1) {{ return x; }}\n")
+                    if ann_k in ("requires", "ensures", "pure", "total"):
+                        expected_verified_rows.add(fn)
+                elif tshape == "Pointer":
+                    m_req = "_requires(p._length >= 1)" if ann_k == "requires" else macro
+                    tu_lines.append(f"int32_t {fn}(const int32_t *p) {m_req} _ensures(1) {{ return *p; }}\n")
+                    if ann_k in ("requires", "ensures", "pure", "total"):
+                        expected_verified_rows.add(fn)
+                else:  # StructWithPtr (no member_regions -> must be rejected!)
+                    m_req = "_requires(x >= 0)" if ann_k == "requires" else macro
+                    tu_lines.append(
+                        f"typedef struct S_{ridx} {{ int32_t *p; int32_t v; }} S_{ridx};\n"
+                        f"int32_t {fn}(S_{ridx} *s, int32_t x) {m_req} _ensures(1) {{ (void)x; return s->v; }}\n"
+                    )
+            elif loc == "Param":
+                if tshape == "Scalar":
+                    tu_lines.append(f"int32_t {fn}({macro} int32_t x) _ensures(1) {{ return x; }}\n")
+                elif tshape == "Pointer":
+                    extra_req = "_requires(p._length >= 1)" if ann_k == "array" else ""
+                    tu_lines.append(f"int32_t {fn}({macro} const int32_t *p) {extra_req} _ensures(1) {{ return p ? *p : 0; }}\n")
+                    if ann_k in ("array", "nullable", "mutable"):
+                        expected_verified_rows.add(fn)
+                else:  # StructWithPtr
+                    tu_lines.append(
+                        f"typedef struct S_{ridx} {{ int32_t *p; int32_t v; }} S_{ridx};\n"
+                        f"int32_t {fn}({macro} S_{ridx} *s) _ensures(1) {{ return s ? s->v : 0; }}\n"
+                    )
+            elif loc == "Typedef":
+                if tshape == "Scalar":
+                    tu_lines.append(
+                        f"typedef {macro} int32_t td_{ridx};\n"
+                        f"int32_t {fn}(td_{ridx} x) _ensures(1) {{ return x; }}\n"
+                    )
+                elif tshape == "Pointer":
+                    tu_lines.append(
+                        f"typedef {macro} const int32_t *td_{ridx};\n"
+                        f"int32_t {fn}(td_{ridx} p) _ensures(1) {{ return p ? *p : 0; }}\n"
+                    )
+                else:
+                    tu_lines.append(
+                        f"typedef {macro} int32_t *td_{ridx};\n"
+                        f"typedef struct S_{ridx} {{ td_{ridx} p; int32_t v; }} S_{ridx};\n"
+                        f"int32_t {fn}(S_{ridx} *s) _ensures(1) {{ return s->v; }}\n"
+                    )
+            elif loc == "StructField":
+                if tshape == "Scalar":
+                    tu_lines.append(
+                        f"typedef struct S_{ridx} {{ {macro} int32_t v; }} S_{ridx};\n"
+                        f"int32_t {fn}(const S_{ridx} *s) _ensures(1) {{ return s->v; }}\n"
+                    )
+                elif tshape == "Pointer":
+                    tu_lines.append(
+                        f"typedef struct S_{ridx} {{ {macro} const int32_t *p; size_t n; }} S_{ridx};\n"
+                        f"int32_t {fn}(const S_{ridx} *s) _requires(s->p._length >= s->n) _ensures(1) {{ return (int32_t)s->n; }}\n"
+                    )
+                    if ann_k == "array":
+                        expected_verified_rows.add(fn)
+                else:
+                    tu_lines.append(
+                        f"typedef struct S_{ridx} {{ {macro} int32_t *p; int32_t *q; }} S_{ridx};\n"
+                        f"int32_t {fn}(const S_{ridx} *s) _ensures(1) {{ (void)s; return 0; }}\n"
+                    )
+            else:  # Body
+                if tshape == "StructWithPtr":
+                    tu_lines.append(
+                        f"typedef struct S_{ridx} {{ int32_t *p; int32_t v; }} S_{ridx};\n"
+                        f"int32_t {fn}(S_{ridx} *s) _ensures(1) {{ {macro} int32_t t = s->v; return t; }}\n"
+                    )
+                else:
+                    tu_lines.append(
+                        f"int32_t {fn}(int32_t x) _ensures(1) {{ {macro} int32_t t = x; return t; }}\n"
+                    )
+
+        ann_tu_c = ann_dir / "pal_ann_matrix.c"
+        ann_tu_c.write_text("".join(tu_lines), encoding="utf-8")
+        orig_pal_fn2 = pv.run_pal_and_fstar
+        pv.run_pal_and_fstar = lambda *a, **kw: (True, "mock-verified")
+        try:
+            ann_res = pv.verify_file(
+                ann_tu_c, [f"-I{ann_dir}"], ann_dir / "cache", False, use_cache=False
+            )["functions"]
+        finally:
+            pv.run_pal_and_fstar = orig_pal_fn2
+
+        for ridx, row in enumerate(ann_rows):
+            fn = f"pict_ann_{ridx}"
+            fe = ann_res[fn]
+            if fn in expected_verified_rows:
+                assert fe["status"] == "verified", f"ann_matrix row {ridx} {row} expected verified: {fe}"
+            else:
+                assert fe["status"] == "unverified", f"ann_matrix row {ridx} {row} MUST be rejected: {fe}"
+        print(f"[PASS] PAL annotation allowlist PICT matrix ({len(ann_rows)} cases) verified")
+
+        # 18. libFuzzer crash-* artifact preservation & stack trace test
+        fuzz_dir = td_path / "fuzz_crash"
+        fuzz_dir.mkdir()
+        fuzz_c = fuzz_dir / "fuzz_oob.c"
+        fuzz_c.write_text(
+            "#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n"
+            "extern void add_one_u16(int32_t *dst, const uint16_t *src, size_t len);\n"
+            "int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n"
+            "    if (size >= 1) {\n"
+            "        uint16_t *src = (uint16_t *)calloc(8, sizeof(uint16_t));\n"
+            "        int32_t *dst = (int32_t *)calloc(4, sizeof(int32_t));\n"
+            "        add_one_u16(dst, src, 8);\n"
+            "        free(src); free(dst);\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        fuzz_bin = fuzz_dir / "fuzz_oob_bin"
+        # Probe plain clang libFuzzer support first so PGS build failures are never masked as SKIP
+        probe_c = fuzz_dir / "fuzz_probe.c"
+        probe_c.write_text("#include <stddef.h>\n#include <stdint.h>\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t s){(void)d;(void)s;return 0;}\n", encoding="utf-8")
+        r_probe = run([PGS_CC, "-O1", "-fsanitize=fuzzer", str(probe_c), "-o", str(fuzz_dir / "probe_bin")])
+        if r_probe.returncode == 0:
+            r_fb = run([
+                PGS_CC, f"--pgs-cert={cert_path}", "--pgs-strict", "-O2",
+                "-fsanitize=address,undefined,fuzzer", "-fno-sanitize-recover=all",
+                str(kern_c), str(fuzz_c), "-o", str(fuzz_bin),
+            ])
+            assert r_fb.returncode == 0, f"libFuzzer PGS build failed:\n{r_fb.stderr}"
+            art_dir = fuzz_dir / "artifacts"
+            art_dir.mkdir()
+            r_fr = run([str(fuzz_bin), f"-artifact_prefix={art_dir}/", "-runs=10"])
+            assert r_fr.returncode != 0, "expected libFuzzer boundary crash"
+            crashes = list(art_dir.glob("crash-*"))
+            assert len(crashes) >= 1, f"expected crash-* artifact in {art_dir}, stderr:\n{r_fr.stderr}"
+            assert "ProofGuidedSanitizer: region-poisoned" in r_fr.stderr, r_fr.stderr
+            assert "#0 " in r_fr.stderr, f"expected stack trace in stderr:\n{r_fr.stderr}"
+            print(f"[PASS] libFuzzer saved crash artifact ({crashes[0].name}) and printed stack trace")
+        else:
+            print("[SKIP] libFuzzer runtime unavailable in this compiler environment")
 
     print("\nALL PORTABLE CI TESTS PASSED!")
     return 0

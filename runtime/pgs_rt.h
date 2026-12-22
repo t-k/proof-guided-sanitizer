@@ -20,12 +20,17 @@ typedef enum pgs_status {
     PGS_ERR_PRECOND = 8
 } pgs_status_t;
 
+/* Null-pointer policy values passed to pgs_validate_range_math / __pgs_check_region. */
+#define PGS_NULL_FORBIDDEN  0
+#define PGS_NULL_WHEN_EMPTY 1
+#define PGS_NULL_ALWAYS     2
+
 /* Pure arithmetic validators (verified with CBMC & TMT-C). */
 pgs_status_t pgs_validate_range_math(uintptr_t addr,
                                      size_t count,
                                      size_t elem_size,
                                      size_t align,
-                                     int allow_null_when_empty,
+                                     int allow_null_policy,
                                      size_t *out_byte_len);
 
 pgs_status_t pgs_validate_disjoint_math(uintptr_t a1,
