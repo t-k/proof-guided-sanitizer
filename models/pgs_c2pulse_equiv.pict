@@ -1,0 +1,11 @@
+# PICT 2-way model for C2PULSE preprocessor equivalence, built-in _Bool/bool normalization,
+# and divergence location/macro diagnostics in pgs-verify.
+
+BranchShape: None, GuardAndNotC2P, GuardOrC2P, DirectIfndef, HeaderMacroDiv, PurePalGuard
+GuardMacro: Undefined, Defined
+BoolKind: NoBool, StdboolC11, TypedefBoolDiv
+HeaderMode: SourceFile, VerifiedHeader
+
+# Isolate TypedefBoolDiv (soundness negative: #ifdef C2PULSE typedef int bool) to BranchShape=None
+# so expected reason codes remain unambiguous per row.
+IF [BranchShape] <> "None" THEN [BoolKind] <> "TypedefBoolDiv";

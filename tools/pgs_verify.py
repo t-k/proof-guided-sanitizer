@@ -50,7 +50,7 @@ PULSE_EQUIV_ROOT = os.environ.get(
     "PULSE_EQUIV_ROOT", os.path.expanduser("~/work/pulse-equiv")
 )
 
-VERIFIER_RULES_VERSION = "pgs-verify-v4"
+VERIFIER_RULES_VERSION = "pgs-verify-v4.1"
 CERT_INT64_MIN = -(1 << 63)
 CERT_INT64_MAX = (1 << 63) - 1
 
@@ -416,6 +416,155 @@ def preprocess_tu_bytes(
     return res.stdout
 
 
+def preprocess_dD_lines(
+    src_path: Path,
+    extra_flags: List[str],
+    target_flags: Optional[List[str]] = None,
+    isysroot: Optional[str] = None,
+) -> Optional[List[str]]:
+    """
+    Run `clang -E -dD` under the build configuration (without `-DC2PULSE`) so `#define`
+    and `#undef` directives are preserved in source order alongside linemarkers.
+    Returns None if preprocessing fails.
+    """
+    sdk = isysroot if isysroot is not None else get_macos_sdk()
+    cmd = [LLVM_CLANG]
+    if sdk:
+        cmd += ["-isysroot", sdk]
+    if target_flags:
+        cmd += target_flags
+    pal_inc = [f"-I{PAL_ROOT}/examples"] if Path(PAL_ROOT, "examples").exists() else []
+    cmd += ["-E", "-dD", *pal_inc, *extra_flags, str(src_path)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return None
+    return res.stdout.splitlines()
+
+
+def get_macros_at_location(
+    dd_lines: Optional[List[str]],
+    target_file: str,
+    target_line: int,
+    target_source: Optional[str] = None,
+) -> Optional[Dict[str, Optional[str]]]:
+    """
+    Replay `#define` / `#undef` events from `clang -E -dD` output up to `(target_file, target_line)`
+    and return the macro table active immediately before `target_line` is evaluated.
+    Macros affected by `#pragma pop_macro(...)` in `target_source` before `target_line` are
+    marked `None` (`unknown`) until subsequently redefined or undefined.
+    Returns None if the location cannot be tracked reliably (callers report `unknown`).
+    """
+    if dd_lines is None:
+        return None
+    target_resolved = str(Path(target_file).resolve())
+    pop_events: List[Tuple[int, str]] = []
+    if target_source:
+        for idx, raw_ln in enumerate(target_source.splitlines(), start=1):
+            if idx >= target_line:
+                break
+            for pm in re.finditer(r'\bpop_macro\s*\(\s*\\?"([A-Za-z_][A-Za-z0-9_]*)\\?"\s*\)', raw_ln):
+                pop_events.append((idx, pm.group(1)))
+    pop_idx = 0
+
+    resolved_cache: Dict[str, str] = {}
+    cur_file = ""
+    cur_line = 0
+    macros: Dict[str, Optional[str]] = {}
+    lm_re = re.compile(r'^#\s+(\d+)\s+"([^"]+)"')
+    def_re = re.compile(r"^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:\([^)]*\))?(?:\s+(.*))?$")
+    undef_re = re.compile(r"^#\s*undef\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+    pop_re = re.compile(r'^#\s*pragma\s+pop_macro\s*\(\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*\)')
+
+    def _apply_pending_pops(up_to_line: int) -> None:
+        nonlocal pop_idx
+        while pop_idx < len(pop_events) and pop_events[pop_idx][0] < up_to_line:
+            macros[pop_events[pop_idx][1]] = None
+            pop_idx += 1
+
+    for line in dd_lines:
+        m_lm = lm_re.match(line)
+        if m_lm:
+            new_line = int(m_lm.group(1))
+            raw_file = m_lm.group(2)
+            if raw_file.startswith("<") and raw_file.endswith(">"):
+                new_file = raw_file
+            else:
+                if raw_file not in resolved_cache:
+                    try:
+                        resolved_cache[raw_file] = str(Path(raw_file).resolve())
+                    except OSError:
+                        resolved_cache[raw_file] = raw_file
+                new_file = resolved_cache[raw_file]
+            cur_file = new_file
+            cur_line = new_line
+            if cur_file == target_resolved:
+                _apply_pending_pops(cur_line)
+                if cur_line >= target_line:
+                    return dict(macros)
+            continue
+
+        if cur_file == target_resolved:
+            _apply_pending_pops(cur_line)
+            if cur_line >= target_line:
+                return dict(macros)
+
+        if line.startswith("#"):
+            m_def = def_re.match(line)
+            if m_def:
+                macros[m_def.group(1)] = (m_def.group(2) or "").strip()
+            else:
+                m_undef = undef_re.match(line)
+                if m_undef:
+                    macros.pop(m_undef.group(1), None)
+                else:
+                    m_pop = pop_re.match(line)
+                    if m_pop:
+                        macros[m_pop.group(1)] = None
+        cur_line += 1
+    return None
+
+
+def extract_cli_defines(extra_flags: List[str]) -> List[str]:
+    """Extract effective user `-D` macro definitions from compiler flags (respecting `-U`)."""
+    ordered: List[str] = []
+    values: Dict[str, str] = {}
+    i = 0
+    n = len(extra_flags)
+    while i < n:
+        tok = extra_flags[i]
+        if tok == "-D" and i + 1 < n:
+            spec = extra_flags[i + 1]
+            i += 2
+        elif tok.startswith("-D") and len(tok) > 2:
+            spec = tok[2:]
+            i += 1
+        elif tok == "-U" and i + 1 < n:
+            name = extra_flags[i + 1].split("(", 1)[0].strip()
+            values.pop(name, None)
+            ordered = [k for k in ordered if k != name]
+            i += 2
+            continue
+        elif tok.startswith("-U") and len(tok) > 2:
+            name = tok[2:].split("(", 1)[0].strip()
+            values.pop(name, None)
+            ordered = [k for k in ordered if k != name]
+            i += 1
+            continue
+        else:
+            i += 1
+            continue
+        if "=" in spec:
+            lhs, val = spec.split("=", 1)
+        else:
+            lhs, val = spec, "1"
+        name = lhs.split("(", 1)[0].strip()
+        if name:
+            if name not in values:
+                ordered.append(name)
+            values[name] = f"{lhs}={val}"
+    return [values[k] for k in ordered]
+
+
 def strip_pal_from_preprocessed(pp_text: str) -> str:
     """Strip __attribute__((annotate("pal-..."))) and __pal_c_assert/pal_c_assert_enabled."""
     # Remove balanced __attribute__((annotate(...)))
@@ -589,9 +738,13 @@ def extract_pp_function_bodies(pp_text: str, fn_names: Set[str]) -> Dict[str, st
                     after_params = _match_balanced_parens(p)
                     if after_params != -1:
                         q = _skip_ws_and_comments(after_params)
-                        # Allow optional trailing __attribute__((...)) before '{'
-                        while q < n and pp_text.startswith("__attribute__", q):
-                            q = _skip_ws_and_comments(q + len("__attribute__"))
+                        # Allow optional trailing __attribute__((...)) / __attribute((...)) before '{'
+                        while q < n and (
+                            pp_text.startswith("__attribute__", q)
+                            or pp_text.startswith("__attribute", q)
+                        ):
+                            attr_kw = "__attribute__" if pp_text.startswith("__attribute__", q) else "__attribute"
+                            q = _skip_ws_and_comments(q + len(attr_kw))
                             if q < n and pp_text[q] == "(":
                                 q2 = _match_balanced_parens(q)
                                 if q2 == -1:
@@ -604,7 +757,7 @@ def extract_pp_function_bodies(pp_text: str, fn_names: Set[str]) -> Dict[str, st
                         if q != -1 and q < n and pp_text[q] == "{":
                             end_idx = _find_matching_brace(pp_text, q)
                             if end_idx > 0:
-                                bodies[ident] = normalize_c_tokens(pp_text[q:end_idx])
+                                bodies[ident] = normalize_c_tokens(pp_text[start:end_idx])
                                 i = end_idx
                                 continue
             continue
@@ -796,34 +949,309 @@ def unwrap_parens(s: str) -> str:
     return s
 
 
-def check_c2pulse_divergence(fn_text: str) -> bool:
-    """
-    Fail-closed check: return True if the function text contains any
-    C2PULSE preprocessor conditional (#ifdef/#ifndef/#if/#elif C2PULSE)
-    EXCEPT pure pal.h annotation macros.
-    """
-    span = fn_text.splitlines()
-    in_c2pulse = False
-    for line in span:
-        s = line.strip()
-        if re.match(r"^#\s*(if|ifdef|ifndef|elif)\b.*\bC2PULSE\b", s):
-            if re.match(r"^#\s*ifndef\b", s) or "!defined" in s:
-                return True
-            in_c2pulse = True
+_PP_EXPR_KEYWORDS = frozenset(
+    {
+        "if",
+        "ifdef",
+        "ifndef",
+        "elif",
+        "defined",
+        "C2PULSE",
+        "__has_builtin",
+        "__has_feature",
+        "__has_attribute",
+        "__has_c_attribute",
+        "__has_extension",
+        "__has_include",
+        "__has_include_next",
+    }
+)
+
+
+_PP_HAS_QUERY_RE = re.compile(
+    r"\b(?:__has_builtin|__has_feature|__has_attribute|__has_c_attribute|"
+    r"__has_extension|__has_include|__has_include_next)\s*\([^)]*\)"
+)
+_CHAR_LITERAL_RE = re.compile(r"'(?:[^'\\]|\\.)*'")
+
+
+def _extract_directive_macros(directive: str) -> List[str]:
+    """Return ordered unique non-C2PULSE macro identifiers referenced by a preprocessor conditional."""
+    body = _CHAR_LITERAL_RE.sub(" ", _PP_HAS_QUERY_RE.sub(" ", strip_c_comments(directive)))
+    seen: Set[str] = set()
+    out: List[str] = []
+    for ident in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", body):
+        if ident in _PP_EXPR_KEYWORDS or ident in seen:
             continue
-        if in_c2pulse:
-            if re.match(r"^#\s*(else|elif)\b", s):
+        seen.add(ident)
+        out.append(ident)
+    return out
+
+
+def _logical_pp_lines(text: str, base_line: int = 1) -> List[Tuple[int, str]]:
+    """
+    Convert raw C source text into logical lines following C translation phases 2-3:
+      1. Splice backslash-newline continuations WITHOUT inserting spaces (so `#ifd\\n ef` -> `#ifdef`).
+      2. Replace C comments (`/* ... */` and `// ...`) with a single space while preserving
+         newlines and string/char literals (so `/**/ #ifdef` and `# /**/ ifdef` normalize cleanly).
+      3. Normalize leading C digraph `%:` to `#`.
+    Returns `(start_line_1based, stripped_logical_line)` pairs.
+    """
+    # Phase 2: splice backslash-newline while tracking original 1-based line numbers
+    spliced_chars: List[str] = []
+    char_lines: List[int] = []
+    line_no = base_line
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] == "\n":
+            i += 2
+            line_no += 1
+            continue
+        if ch == "\\" and i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+            i += 3
+            line_no += 1
+            continue
+        spliced_chars.append(ch)
+        char_lines.append(line_no)
+        if ch == "\n":
+            line_no += 1
+        i += 1
+    spliced = "".join(spliced_chars)
+
+    # Phase 3: strip comments preserving newlines and string/char literals
+    clean_chars: List[str] = []
+    clean_lines: List[int] = []
+    m = len(spliced)
+    i = 0
+    in_str: Optional[str] = None
+    while i < m:
+        ch = spliced[i]
+        ln = char_lines[i]
+        if in_str is not None:
+            clean_chars.append(ch)
+            clean_lines.append(ln)
+            if ch == "\\" and i + 1 < m:
+                clean_chars.append(spliced[i + 1])
+                clean_lines.append(char_lines[i + 1])
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            clean_chars.append(ch)
+            clean_lines.append(ln)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < m and spliced[i + 1] == "/":
+            clean_chars.append(" ")
+            clean_lines.append(ln)
+            i += 2
+            while i < m and spliced[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < m and spliced[i + 1] == "*":
+            clean_chars.append(" ")
+            clean_lines.append(ln)
+            i += 2
+            while i + 1 < m and not (spliced[i] == "*" and spliced[i + 1] == "/"):
+                if spliced[i] == "\n":
+                    clean_chars.append("\n")
+                    clean_lines.append(char_lines[i])
+                i += 1
+            i = min(m, i + 2)
+            continue
+        clean_chars.append(ch)
+        clean_lines.append(ln)
+        i += 1
+
+    # Split into lines with original start line numbers and normalize leading `%:` digraph
+    out: List[Tuple[int, str]] = []
+    cur_buf: List[str] = []
+    cur_start: Optional[int] = None
+    for ch, ln in zip(clean_chars, clean_lines):
+        if ch == "\n":
+            s = "".join(cur_buf).strip()
+            if s.startswith("%:"):
+                s = "#" + s[2:]
+            out.append((cur_start if cur_start is not None else ln, s))
+            cur_buf = []
+            cur_start = None
+        else:
+            if cur_start is None:
+                cur_start = ln
+            cur_buf.append(ch)
+    if cur_buf:
+        s = "".join(cur_buf).strip()
+        if s.startswith("%:"):
+            s = "#" + s[2:]
+        out.append((cur_start if cur_start is not None else line_no, s))
+    return out
+
+
+def has_non_pal_preprocessor_conditional(text: str) -> bool:
+    """
+    Return True if `text` (e.g., a function signature before `{`) contains any preprocessor
+    conditional (`#if`/`#ifdef`/`#ifndef`/`#elif`) or unmatched `#else`/`#endif` fragment
+    other than pure `#ifdef C2PULSE` / `#if defined(C2PULSE)` blocks wrapping only PAL
+    annotation macros with no `#else`/`#elif`.
+    """
+    logical_lines = _logical_pp_lines(text, base_line=1)
+    in_pure_c2p = False
+    for _line_no, s in logical_lines:
+        if in_pure_c2p:
+            if re.match(r"^#\s*(if|ifdef|ifndef|else|elif)\b", s):
                 return True
             if re.match(r"^#\s*endif\b", s):
-                in_c2pulse = False
+                in_pure_c2p = False
                 continue
-            cleaned = strip_c_comments(s).strip()
-            if cleaned and not re.match(
+            if s and not re.match(
                 r"^(_requires|_ensures|_invariant|_decreases|_assert|_ghost_stmt)\b",
-                cleaned,
+                s,
             ):
                 return True
+            continue
+        if re.match(r"^#\s*(if|ifdef|ifndef|else|elif|endif)\b", s):
+            is_simple_c2p = bool(
+                re.match(r"^#\s*ifdef\s+C2PULSE\s*$", s)
+                or re.match(r"^#\s*if\s+defined\s*(?:\(\s*C2PULSE\s*\)|\s+C2PULSE)\s*$", s)
+            )
+            if is_simple_c2p:
+                in_pure_c2p = True
+            else:
+                return True
     return False
+
+
+def find_c2pulse_directives(fn_text: str, base_line: int = 1) -> List[Dict[str, Any]]:
+    """
+    Find all non-pure-PAL preprocessor conditionals referencing `C2PULSE` (and any sibling
+    `#elif` branches in the same conditional group) inside `fn_text`.
+    Pure `#ifdef C2PULSE` / `#if defined(C2PULSE)` blocks containing only PAL annotation
+    macros (`_requires`, `_ensures`, `_invariant`, `_decreases`, `_assert`, `_ghost_stmt`)
+    and no `#else`/`#elif` are excluded.
+    """
+    logical_lines = _logical_pp_lines(fn_text, base_line=base_line)
+    findings: List[Dict[str, Any]] = []
+    in_pure_c2p = False
+    pure_c2p_depth = 0
+    pure_c2p_start: Optional[Tuple[int, str]] = None
+    pure_c2p_recorded = False
+    # Track nesting depth of active non-pure C2PULSE conditional groups so sibling #elif branches are recorded
+    c2p_group_depths: List[int] = []
+    pp_depth = 0
+
+    for line_no, s in logical_lines:
+        if in_pure_c2p:
+            if re.match(r"^#\s*(if|ifdef|ifndef)\b", s):
+                pure_c2p_depth += 1
+                pp_depth += 1
+                if not pure_c2p_recorded and pure_c2p_start is not None:
+                    findings.append(
+                        {
+                            "line": pure_c2p_start[0],
+                            "directive": pure_c2p_start[1],
+                            "macros": _extract_directive_macros(pure_c2p_start[1]),
+                        }
+                    )
+                    pure_c2p_recorded = True
+                continue
+            if re.match(r"^#\s*endif\b", s):
+                pp_depth = max(0, pp_depth - 1)
+                if pure_c2p_depth == 0:
+                    in_pure_c2p = False
+                    pure_c2p_start = None
+                    pure_c2p_recorded = False
+                else:
+                    pure_c2p_depth -= 1
+                continue
+            if pure_c2p_depth == 0 and re.match(r"^#\s*(else|elif)\b", s):
+                if not pure_c2p_recorded and pure_c2p_start is not None:
+                    findings.append(
+                        {
+                            "line": pure_c2p_start[0],
+                            "directive": pure_c2p_start[1],
+                            "macros": _extract_directive_macros(pure_c2p_start[1]),
+                        }
+                    )
+                    pure_c2p_recorded = True
+                if re.match(r"^#\s*elif\b", s):
+                    findings.append(
+                        {
+                            "line": line_no,
+                            "directive": s,
+                            "macros": _extract_directive_macros(s),
+                        }
+                    )
+                continue
+            if s and not re.match(
+                r"^(_requires|_ensures|_invariant|_decreases|_assert|_ghost_stmt)\b",
+                s,
+            ):
+                if not pure_c2p_recorded and pure_c2p_start is not None:
+                    findings.append(
+                        {
+                            "line": pure_c2p_start[0],
+                            "directive": pure_c2p_start[1],
+                            "macros": _extract_directive_macros(pure_c2p_start[1]),
+                        }
+                    )
+                    pure_c2p_recorded = True
+            continue
+
+        if re.match(r"^#\s*(if|ifdef|ifndef)\b", s):
+            pp_depth += 1
+            if re.search(r"\bC2PULSE\b", s):
+                is_simple_ifdef = bool(
+                    re.match(r"^#\s*ifdef\s+C2PULSE\s*$", s)
+                    or re.match(r"^#\s*if\s+defined\s*(?:\(\s*C2PULSE\s*\)|\s+C2PULSE)\s*$", s)
+                )
+                if is_simple_ifdef:
+                    in_pure_c2p = True
+                    pure_c2p_depth = 0
+                    pure_c2p_start = (line_no, s)
+                    pure_c2p_recorded = False
+                else:
+                    c2p_group_depths.append(pp_depth)
+                    findings.append(
+                        {
+                            "line": line_no,
+                            "directive": s,
+                            "macros": _extract_directive_macros(s),
+                        }
+                    )
+            continue
+
+        if re.match(r"^#\s*elif\b", s):
+            if re.search(r"\bC2PULSE\b", s) or (c2p_group_depths and c2p_group_depths[-1] == pp_depth):
+                if not (c2p_group_depths and c2p_group_depths[-1] == pp_depth):
+                    c2p_group_depths.append(pp_depth)
+                findings.append(
+                    {
+                        "line": line_no,
+                        "directive": s,
+                        "macros": _extract_directive_macros(s),
+                    }
+                )
+            continue
+
+        if re.match(r"^#\s*endif\b", s):
+            if c2p_group_depths and c2p_group_depths[-1] == pp_depth:
+                c2p_group_depths.pop()
+            pp_depth = max(0, pp_depth - 1)
+    return findings
+
+
+def check_c2pulse_divergence(fn_text: str) -> bool:
+    """
+    Return True if the function text contains any non-pure-PAL C2PULSE preprocessor
+    conditional (#ifdef/#ifndef/#if/#elif C2PULSE).
+    """
+    return bool(find_c2pulse_directives(fn_text, base_line=1))
 
 
 def _strip_fstar_comments(txt: str) -> str:
@@ -1755,9 +2183,72 @@ def extract_function_span_text(
 
 
 def extract_signature_text(func_text: str) -> str:
-    """Return text of function header before the opening '{' of the body."""
-    idx = func_text.find("{")
-    return func_text[:idx] if idx != -1 else func_text
+    """Return text of function header before the opening '{' of the body (skipping comments/strings)."""
+    n = len(func_text)
+    i = 0
+    in_str: Optional[str] = None
+    while i < n:
+        ch = func_text[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and func_text[i + 1] == "/":
+            i += 2
+            while i < n and func_text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and func_text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (func_text[i] == "*" and func_text[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            continue
+        if ch == "{":
+            return func_text[:i]
+        i += 1
+    return func_text
+
+
+def extract_signature_text_from_ast(
+    src_bytes: bytes,
+    func_node: Dict[str, Any],
+) -> Optional[str]:
+    """
+    Extract exact raw signature span from the start of `func_node` up to the opening `{`
+    of its `CompoundStmt` body using Clang AST byte offsets. Returns None if unavailable.
+    """
+    begin = func_node.get("range", {}).get("begin", {})
+    b_off = begin.get("offset")
+    if b_off is None:
+        b_off = begin.get("expansionLoc", {}).get("offset")
+    body_node = next(
+        (c for c in func_node.get("inner", []) if isinstance(c, dict) and c.get("kind") == "CompoundStmt"),
+        None,
+    )
+    if body_node is None:
+        return None
+    body_begin = body_node.get("range", {}).get("begin", {})
+    body_off = body_begin.get("offset")
+    if body_off is None:
+        body_off = body_begin.get("expansionLoc", {}).get("offset")
+    if (
+        not isinstance(b_off, int)
+        or not isinstance(body_off, int)
+        or b_off < 0
+        or body_off < b_off
+        or body_off > len(src_bytes)
+    ):
+        return None
+    return src_bytes[b_off:body_off].decode("utf-8", errors="replace")
 
 
 def run_pal_and_fstar(
@@ -2041,16 +2532,49 @@ _AST_IGNORE_KEYS = {
 }
 
 
-def _canonicalize_ast_node(node: Any) -> Any:
+def _has_user_bool_type_decl(node: Any) -> bool:
+    """
+    Return True if the AST declares any user-defined typedef/struct/union/enum named `bool`.
+    When False in both compared ASTs, Clang's `_Bool` vs `bool` type spelling is guaranteed
+    to refer to the identical built-in boolean type.
+    """
+    if isinstance(node, dict):
+        if node.get("kind") in ("TypedefDecl", "RecordDecl", "EnumDecl") and node.get("name") == "bool":
+            return True
+        for v in node.values():
+            if isinstance(v, (dict, list)) and _has_user_bool_type_decl(v):
+                return True
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)) and _has_user_bool_type_decl(item):
+                return True
+    return False
+
+
+def _normalize_type_dict_bool(type_obj: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in sorted(type_obj.items()):
+        if k in ("qualType", "desugaredQualType") and isinstance(v, str):
+            out[k] = re.sub(r"\b_Bool\b", "bool", v)
+        else:
+            out[k] = v
+    return out
+
+
+def _canonicalize_ast_node(node: Any, normalize_builtin_bool: bool = False) -> Any:
     """Strip source locations and per-invocation pointer IDs while keeping all types, ops, and values."""
     if isinstance(node, dict):
-        return {
-            k: _canonicalize_ast_node(v)
-            for k, v in sorted(node.items())
-            if k not in _AST_IGNORE_KEYS and not k.endswith("Id")
-        }
+        out: Dict[str, Any] = {}
+        for k, v in sorted(node.items()):
+            if k in _AST_IGNORE_KEYS or k.endswith("Id"):
+                continue
+            if normalize_builtin_bool and k in ("type", "argType") and isinstance(v, dict):
+                out[k] = _normalize_type_dict_bool(v)
+            else:
+                out[k] = _canonicalize_ast_node(v, normalize_builtin_bool=normalize_builtin_bool)
+        return out
     if isinstance(node, list):
-        return [_canonicalize_ast_node(item) for item in node]
+        return [_canonicalize_ast_node(item, normalize_builtin_bool=normalize_builtin_bool) for item in node]
     return node
 
 
@@ -2095,7 +2619,7 @@ def _is_pal_ghost_stmtexpr(node: Any) -> bool:
     )
 
 
-def _canonicalize_ast_strip_pal(node: Any) -> Any:
+def _canonicalize_ast_strip_pal(node: Any, normalize_builtin_bool: bool = False) -> Any:
     """
     Canonicalize a Clang AST node while stripping ONLY PAL-specific annotations/ghost wrappers
     (`pal-*` AnnotateAttr, PAL-only AttributedStmt wrappers around loops/stmts, and `_assert`/
@@ -2109,25 +2633,27 @@ def _canonicalize_ast_strip_pal(node: Any) -> Any:
             if isinstance(inner, list) and inner:
                 kept = [c for c in inner if not _is_pal_annotate_attr(c)]
                 if len(kept) == 1 and len(kept) < len(inner):
-                    return _canonicalize_ast_strip_pal(kept[0])
+                    return _canonicalize_ast_strip_pal(kept[0], normalize_builtin_bool=normalize_builtin_bool)
         out: Dict[str, Any] = {}
         for k, v in sorted(node.items()):
             if k in _AST_IGNORE_KEYS or k.endswith("Id"):
                 continue
             if k == "inner" and isinstance(v, list):
                 filtered = [
-                    _canonicalize_ast_strip_pal(item)
+                    _canonicalize_ast_strip_pal(item, normalize_builtin_bool=normalize_builtin_bool)
                     for item in v
                     if not _is_pal_annotate_attr(item) and not _is_pal_ghost_stmtexpr(item)
                 ]
                 if filtered:
                     out[k] = filtered
+            elif normalize_builtin_bool and k in ("type", "argType") and isinstance(v, dict):
+                out[k] = _normalize_type_dict_bool(v)
             else:
-                out[k] = _canonicalize_ast_strip_pal(v)
+                out[k] = _canonicalize_ast_strip_pal(v, normalize_builtin_bool=normalize_builtin_bool)
         return out
     if isinstance(node, list):
         return [
-            _canonicalize_ast_strip_pal(item)
+            _canonicalize_ast_strip_pal(item, normalize_builtin_bool=normalize_builtin_bool)
             for item in node
             if not _is_pal_annotate_attr(item) and not _is_pal_ghost_stmtexpr(item)
         ]
@@ -2276,7 +2802,6 @@ def verify_file(
     build_fn_asts, build_enum_asts = _collect_ast_func_decls_and_enums(
         build_ast, real_path, in_scope_fn=_is_in_scope_file, ast_files=build_ast_files
     )
-    build_fn_asts_nopal = {k: _canonicalize_ast_strip_pal(v) for k, v in build_fn_asts.items()}
 
     # Preprocess & AST-dump WITH -DC2PULSE. If a TU calls #ifndef C2PULSE helpers and fails to
     # parse under -DC2PULSE while parsing cleanly without -DC2PULSE, fail-closed with an
@@ -2326,7 +2851,16 @@ def verify_file(
     verify_fn_asts, verify_enum_asts = _collect_ast_func_decls_and_enums(
         ast, real_path, in_scope_fn=_is_in_scope_file, ast_files=ast_files
     )
-    verify_fn_asts_nopal = {k: _canonicalize_ast_strip_pal(v) for k, v in verify_fn_asts.items()}
+    can_norm_bool_c2p = not _has_user_bool_type_decl(build_ast) and not _has_user_bool_type_decl(ast)
+    build_fn_asts_nopal = {
+        k: _canonicalize_ast_strip_pal(v, normalize_builtin_bool=can_norm_bool_c2p)
+        for k, v in build_fn_asts.items()
+    }
+    verify_fn_asts_nopal = {
+        k: _canonicalize_ast_strip_pal(v, normalize_builtin_bool=can_norm_bool_c2p)
+        for k, v in verify_fn_asts.items()
+    }
+    can_norm_bool_std = False
     pal_default_record_layouts: Dict[str, Dict[str, Any]] = {}
     if has_explicit_std:
         pal_default_flags = strip_std_flags(extra_flags)
@@ -2345,6 +2879,14 @@ def verify_file(
             pal_default_fn_asts, pal_default_enum_asts = _collect_ast_func_decls_and_enums(
                 pal_default_ast, real_path, in_scope_fn=_is_in_scope_file, ast_files=pal_default_ast_files
             )
+            can_norm_bool_std = (
+                not _has_user_bool_type_decl(ast) and not _has_user_bool_type_decl(pal_default_ast)
+            )
+            if can_norm_bool_std:
+                pal_default_fn_asts = {
+                    k: _canonicalize_ast_node(v, normalize_builtin_bool=True)
+                    for k, v in pal_default_fn_asts.items()
+                }
             pal_default_record_layouts = dump_record_layouts(
                 real_path, pal_default_flags, target_flags=t_flags, isysroot=isysroot, with_c2pulse=True
             )
@@ -2401,6 +2943,94 @@ def verify_file(
     candidates: Dict[str, Dict[str, Any]] = {}
     results: Dict[str, Dict[str, Any]] = {}
     needs_pulse_equiv: Set[str] = set()
+    cli_defines = extract_cli_defines(extra_flags)
+    build_dd_loaded = False
+    build_dd_lines: Optional[List[str]] = None
+
+    def _get_build_dd_lines() -> Optional[List[str]]:
+        nonlocal build_dd_loaded, build_dd_lines
+        if not build_dd_loaded:
+            build_dd_loaded = True
+            build_dd_lines = preprocess_dD_lines(
+                real_path, extra_flags, target_flags=t_flags, isysroot=isysroot
+            )
+        return build_dd_lines
+
+    def _func_start_line(src_bytes: bytes, func_node: Dict[str, Any]) -> int:
+        begin = func_node.get("range", {}).get("begin", {})
+        b_off = begin.get("offset")
+        if b_off is None:
+            b_off = begin.get("expansionLoc", {}).get("offset", 0)
+        if not isinstance(b_off, int) or b_off < 0:
+            return 1
+        return src_bytes[:b_off].count(b"\n") + 1
+
+    def _format_c2pulse_diagnostic(
+        file_path: str,
+        fn_start_line: int,
+        directives: List[Dict[str, Any]],
+    ) -> Tuple[Dict[str, Any], str]:
+        dd_lines = _get_build_dd_lines() if directives else None
+        diag: Dict[str, Any] = {}
+        if directives:
+            first = directives[0]
+            loc = f"{file_path}:{first['line']}"
+            diag["location"] = loc
+            diag["directive"] = first["directive"]
+            dir_entries: List[Dict[str, Any]] = []
+            macro_states: Dict[str, str] = {}
+            target_src_text = (
+                file_bytes_cache[file_path].decode("utf-8", errors="replace")
+                if file_path in file_bytes_cache
+                else None
+            )
+            for d in directives:
+                d_macros_map = (
+                    get_macros_at_location(dd_lines, file_path, d["line"], target_source=target_src_text)
+                    if d["macros"]
+                    else None
+                )
+                d_states: Dict[str, str] = {}
+                for m in d["macros"]:
+                    if d_macros_map is None:
+                        st = "unknown"
+                    elif m in d_macros_map:
+                        val = d_macros_map[m]
+                        if val is None:
+                            st = "unknown"
+                        else:
+                            st = "defined" if val == "" else f"defined({val})"
+                    else:
+                        st = "undefined"
+                    d_states[m] = st
+                    if m not in macro_states:
+                        macro_states[m] = st
+                entry: Dict[str, Any] = {
+                    "location": f"{file_path}:{d['line']}",
+                    "directive": d["directive"],
+                }
+                if d_states:
+                    entry["macros"] = d_states
+                dir_entries.append(entry)
+            if len(dir_entries) > 1:
+                diag["directives"] = dir_entries
+            if macro_states:
+                diag["macros"] = macro_states
+        else:
+            loc = f"{file_path}:{fn_start_line}"
+            diag["location"] = loc
+        if cli_defines:
+            diag["active_defines"] = list(cli_defines)
+
+        parts = [f"at {diag['location']}"]
+        if "directive" in diag:
+            parts.append(diag["directive"])
+        if "macros" in diag:
+            m_str = ", ".join(f"{k}={v}" for k, v in diag["macros"].items())
+            parts.append(f"macros: {m_str}")
+        if cli_defines:
+            parts.append(f"-D: {', '.join(cli_defines)}")
+        return diag, "; ".join(parts)
 
     for decl in ast.get("inner", []):
         if not isinstance(decl, dict) or decl.get("kind") != "FunctionDecl":
@@ -2422,10 +3052,18 @@ def verify_file(
         if is_header_fn and fn_name not in reachable_fn_names:
             continue
 
-        def mark_unverified(reason: str) -> None:
-            results[fn_name] = {"status": "unverified", "reason": reason}
+        def mark_unverified(
+            reason: str,
+            diagnostic: Optional[Dict[str, Any]] = None,
+            diag_summary: Optional[str] = None,
+        ) -> None:
+            entry: Dict[str, Any] = {"status": "unverified", "reason": reason}
+            if diagnostic is not None:
+                entry["diagnostic"] = diagnostic
+            results[fn_name] = entry
             if verbose:
-                print(f"  [UNVERIFIED] {fn_name}: {reason}", file=sys.stderr)
+                suffix = f" ({diag_summary})" if diag_summary else ""
+                print(f"  [UNVERIFIED] {fn_name}: {reason}{suffix}", file=sys.stderr)
 
         if current_file not in file_bytes_cache:
             try:
@@ -2448,7 +3086,9 @@ def verify_file(
         else:
             fn_text = extract_function_span_text(cur_bytes, decl)
 
-        sig_text = strip_c_comments(extract_signature_text(fn_text))
+        raw_sig_text_opt = extract_signature_text_from_ast(cur_bytes, decl)
+        raw_sig_text = raw_sig_text_opt if raw_sig_text_opt is not None else extract_signature_text(fn_text)
+        sig_text = strip_c_comments(raw_sig_text)
         body_text = strip_c_comments(fn_text)
 
         has_pal_ann_early = bool(
@@ -2472,7 +3112,13 @@ def verify_file(
             mark_unverified("contains_pal_admit_or_ignore")
             continue
 
-        c2p_div = check_c2pulse_divergence(fn_text)
+        fn_start_line = _func_start_line(cur_bytes, decl)
+        if raw_sig_text_opt is None:
+            mark_unverified("signature_span_unavailable")
+            continue
+        sig_c2p_directives = find_c2pulse_directives(raw_sig_text, base_line=fn_start_line)
+        c2p_directives = find_c2pulse_directives(fn_text, base_line=fn_start_line)
+        c2p_div = bool(c2p_directives)
         body_mismatch = (
             fn_name not in pp_build_bodies
             or fn_name not in pp_verify_bodies
@@ -2487,11 +3133,15 @@ def verify_file(
             or fn_name not in verify_fn_asts_nopal
             or build_fn_asts_nopal[fn_name] != verify_fn_asts_nopal[fn_name]
         )
-        if c2p_div or body_mismatch or enum_mismatch or ast_mismatch:
+        # Signature-level C2PULSE conditionals can diverge in ways not visible in body/AST JSON
+        # (e.g., macro-hidden _requires, [static N] array bounds, or nonnull(idx) attributes),
+        # so always fail-closed on signature C2PULSE directives; only body-only conditionals
+        # are allowed to pass when preprocessed body, PAL-stripped AST, and enums match.
+        if sig_c2p_directives or body_mismatch or enum_mismatch or ast_mismatch:
             if not use_pulse_equiv:
-                mark_unverified(
+                div_reason = (
                     "c2pulse_preprocessor_divergence"
-                    if c2p_div
+                    if (sig_c2p_directives or (c2p_div and body_mismatch))
                     else (
                         "c2pulse_enum_divergence"
                         if enum_mismatch and not body_mismatch
@@ -2502,18 +3152,34 @@ def verify_file(
                         )
                     )
                 )
+                diag_obj, diag_msg = _format_c2pulse_diagnostic(
+                    current_file,
+                    fn_start_line,
+                    sig_c2p_directives if sig_c2p_directives else c2p_directives,
+                )
+                mark_unverified(div_reason, diagnostic=diag_obj, diag_summary=diag_msg)
                 continue
             needs_pulse_equiv.add(fn_name)
+
+        if has_non_pal_preprocessor_conditional(raw_sig_text):
+            diag_obj, diag_msg = _format_c2pulse_diagnostic(current_file, fn_start_line, [])
+            mark_unverified("signature_preprocessor_conditional", diagnostic=diag_obj, diag_summary=diag_msg)
+            continue
 
         if has_explicit_std:
             if pal_default_failed:
                 mark_unverified("std_default_preprocess_failed")
                 continue
+            verify_fn_ast_for_std = (
+                _canonicalize_ast_node(verify_fn_asts[fn_name], normalize_builtin_bool=True)
+                if can_norm_bool_std and fn_name in verify_fn_asts
+                else verify_fn_asts.get(fn_name)
+            )
             if (
                 fn_name not in pp_pal_default_bodies
                 or pp_verify_bodies.get(fn_name) != pp_pal_default_bodies[fn_name]
                 or fn_name not in pal_default_fn_asts
-                or verify_fn_asts.get(fn_name) != pal_default_fn_asts[fn_name]
+                or verify_fn_ast_for_std != pal_default_fn_asts[fn_name]
             ):
                 mark_unverified("std_preprocessor_divergence")
                 continue
@@ -2640,7 +3306,11 @@ def verify_file(
             param_by_name[pname] = p_entry
 
         if param_err:
-            mark_unverified(param_err)
+            if param_err.startswith("c2pulse_"):
+                diag_obj, diag_msg = _format_c2pulse_diagnostic(current_file, fn_start_line, [])
+                mark_unverified(param_err, diagnostic=diag_obj, diag_summary=diag_msg)
+            else:
+                mark_unverified(param_err)
             continue
 
         # Support MULTIPLE length constraints per array parameter (never overwrite!)

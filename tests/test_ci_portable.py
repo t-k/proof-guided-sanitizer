@@ -2154,6 +2154,420 @@ def main() -> int:
         else:
             print("[SKIP] libFuzzer runtime unavailable in this compiler environment")
 
+        # 19. C2PULSE preprocessor equivalence, built-in _Bool/bool normalization, & diagnostics PICT matrix
+        assert pv.extract_cli_defines(
+            ["-DFOO", "-DBAR=2", "-D", "BAZ=3", "-DFN(x)=((x)+1)", "-UBAR", "-UFN", "-U", "NONEXIST"]
+        ) == [
+            "FOO=1",
+            "BAZ=3",
+        ]
+        multiline_fn = (
+            "static inline int f(int x) {\n"
+            "#if !defined(C2PULSE) && \\\n"
+            "    !defined(SCALAR_ONLY) && __has_builtin(__builtin_bswap32) && __has_include(<stdbool.h>)\n"
+            "    return x + 1;\n"
+            "#else\n"
+            "    return x + 2;\n"
+            "#endif\n"
+            "}\n"
+        )
+        ml_dirs = pv.find_c2pulse_directives(multiline_fn, base_line=10)
+        assert len(ml_dirs) == 1 and ml_dirs[0]["line"] == 11, ml_dirs
+        assert ml_dirs[0]["macros"] == ["SCALAR_ONLY"], ml_dirs
+
+        elif_fn = (
+            "static inline int g(int x) {\n"
+            "#ifdef C2PULSE\n"
+            "    return x + 1;\n"
+            "#elif defined(FALLBACK_GUARD)\n"
+            "    return x + 2;\n"
+            "#else\n"
+            "    return x + 3;\n"
+            "#endif\n"
+            "}\n"
+        )
+        elif_dirs = pv.find_c2pulse_directives(elif_fn, base_line=20)
+        assert len(elif_dirs) == 2 and elif_dirs[1]["line"] == 23 and elif_dirs[1]["macros"] == ["FALLBACK_GUARD"], elif_dirs
+
+        # Compound #if ... C2PULSE followed by sibling #elif and char literal exclusion
+        comp_elif_fn = (
+            "static inline int h(int x) {\n"
+            "#if !defined(C2PULSE) && (FLAG_A == 'A')\n"
+            "    return x + 1;\n"
+            "#elif defined(FLAG_B)\n"
+            "    return x + 2;\n"
+            "#else\n"
+            "    return x + 3;\n"
+            "#endif\n"
+            "}\n"
+        )
+        comp_dirs = pv.find_c2pulse_directives(comp_elif_fn, base_line=30)
+        assert len(comp_dirs) == 2, comp_dirs
+        assert comp_dirs[0]["macros"] == ["FLAG_A"] and comp_dirs[1]["macros"] == ["FLAG_B"], comp_dirs
+
+        # Line-splice without space (#ifd\nef), leading/inner comment, and %: digraph detection
+        obf_fn = (
+            "int obf(int x) {\n"
+            "/**/ #ifdef C2PULSE\n"
+            "    return x;\n"
+            "#else\n"
+            "    return x + 1;\n"
+            "#endif\n"
+            "# /**/ ifd\\\n"
+            "ef C2PULSE\n"
+            "    return x;\n"
+            "#else\n"
+            "    return x + 2;\n"
+            "#endif\n"
+            "%:ifndef C2PULSE\n"
+            "    return x + 3;\n"
+            "#endif\n"
+            "}\n"
+        )
+        obf_dirs = pv.find_c2pulse_directives(obf_fn, base_line=1)
+        assert len(obf_dirs) == 3, obf_dirs
+
+        # Direct unit test of _has_user_bool_type_decl and _Bool/bool AST normalization (both type and argType)
+        ast_u = {
+            "kind": "FunctionDecl",
+            "name": "f",
+            "type": {"qualType": "_Bool (const uint8_t *)"},
+            "inner": [{"kind": "UnaryExprOrTypeTraitExpr", "argType": {"qualType": "_Bool"}}],
+        }
+        ast_b = {
+            "kind": "FunctionDecl",
+            "name": "f",
+            "type": {"qualType": "bool (const uint8_t *)"},
+            "inner": [{"kind": "UnaryExprOrTypeTraitExpr", "argType": {"qualType": "bool"}}],
+        }
+        assert pv._canonicalize_ast_strip_pal(ast_u, normalize_builtin_bool=False) != pv._canonicalize_ast_strip_pal(
+            ast_b, normalize_builtin_bool=False
+        )
+        assert pv._canonicalize_ast_strip_pal(ast_u, normalize_builtin_bool=True) == pv._canonicalize_ast_strip_pal(
+            ast_b, normalize_builtin_bool=True
+        )
+        assert not pv._has_user_bool_type_decl(ast_b)
+        assert pv._has_user_bool_type_decl({"kind": "TranslationUnitDecl", "inner": [{"kind": "TypedefDecl", "name": "bool"}]})
+
+        c2p_pict_path = REPO / "build" / "pict" / "pgs_c2pulse_equiv.tsv"
+        c2p_seed_path = REPO / "models" / "pgs_c2pulse_equiv.seed.tsv"
+        c2p_src = c2p_pict_path if c2p_pict_path.exists() else c2p_seed_path
+        c2p_lines = [ln.split("\t") for ln in c2p_src.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        c2p_keys = c2p_lines[0]
+        c2p_rows = [dict(zip(c2p_keys, vals)) for vals in c2p_lines[1:]]
+        assert len(c2p_rows) >= 12, f"expected >= 12 c2pulse_equiv PICT rows, got {len(c2p_rows)}"
+
+        c2p_dir = td_path / "c2p_equiv"
+        c2p_hdr_dir = c2p_dir / "hdrs"
+        c2p_hdr_dir.mkdir(parents=True)
+        (c2p_hdr_dir / "pal.h").write_text(
+            "#pragma once\n"
+            "#ifdef C2PULSE\n"
+            "#define _requires(p) __attribute__((annotate(\"pal-requires\")))\n"
+            "#define _ensures(p) __attribute__((annotate(\"pal-ensures\")))\n"
+            "#define _array __attribute__((annotate(\"pal-array\")))\n"
+            "#define _invariant(p) __attribute__((annotate(\"pal-invariant\")))\n"
+            "#else\n"
+            "#define _requires(p)\n"
+            "#define _ensures(p)\n"
+            "#define _array\n"
+            "#define _invariant(p)\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+
+        orig_pal_fn3 = pv.run_pal_and_fstar
+        pv.run_pal_and_fstar = lambda *a, **kw: (True, "mock-verified")
+        try:
+            import io as _io
+            import contextlib as _ctxlib
+
+            for ridx, row in enumerate(c2p_rows):
+                bshape = row["BranchShape"]
+                gmacro = row["GuardMacro"]
+                bkind = row["BoolKind"]
+                hmode = row["HeaderMode"]
+
+                case_dir = c2p_dir / f"case_{ridx}"
+                case_hdr_dir = case_dir / "inc"
+                case_hdr_dir.mkdir(parents=True)
+
+                preamble_lines = [
+                    "#include <stddef.h>\n",
+                    "#include <stdint.h>\n",
+                    "#include \"pal.h\"\n",
+                ]
+                if bkind == "StdboolC11":
+                    preamble_lines.insert(0, "#include <stdbool.h>\n")
+                elif bkind == "TypedefBoolDiv":
+                    preamble_lines.insert(
+                        0,
+                        "#ifdef C2PULSE\n"
+                        "typedef int bool;\n"
+                        "#else\n"
+                        "#include <stdbool.h>\n"
+                        "#endif\n",
+                    )
+                if bshape == "HeaderMacroDiv":
+                    preamble_lines.append(
+                        "#ifdef C2PULSE\n"
+                        "#define HDR_DELTA 1\n"
+                        "#else\n"
+                        "#define HDR_DELTA 2\n"
+                        "#endif\n"
+                    )
+
+                ret_type = "bool" if bkind in ("StdboolC11", "TypedefBoolDiv") else "uint32_t"
+                ret_true = "1"
+                ret_false = "0"
+                fn_name = f"c2p_kern_{ridx}"
+                qual = "static inline " if hmode == "VerifiedHeader" else ""
+
+                body_lines: list[str] = []
+                if bshape == "None":
+                    body_lines.append(f"    return (n > 0U && s[0] == 47U) ? ({ret_type}){ret_true} : ({ret_type}){ret_false};\n")
+                elif bshape == "GuardAndNotC2P":
+                    body_lines.append("#if !defined(C2PULSE) && !defined(GUARD_SCALAR)\n")
+                    body_lines.append(f"    return (n > 0U && s[0] == 48U) ? ({ret_type}){ret_true} : ({ret_type}){ret_false};\n")
+                    body_lines.append("#else\n")
+                    body_lines.append(f"    return (n > 0U && s[0] == 47U) ? ({ret_type}){ret_true} : ({ret_type}){ret_false};\n")
+                    body_lines.append("#endif\n")
+                elif bshape == "GuardOrC2P":
+                    body_lines.append("#if defined(C2PULSE) || defined(GUARD_SCALAR)\n")
+                    body_lines.append(f"    return (n > 0U && s[0] == 47U) ? ({ret_type}){ret_true} : ({ret_type}){ret_false};\n")
+                    body_lines.append("#else\n")
+                    body_lines.append(f"    return (n > 0U && s[0] == 48U) ? ({ret_type}){ret_true} : ({ret_type}){ret_false};\n")
+                    body_lines.append("#endif\n")
+                elif bshape == "DirectIfndef":
+                    body_lines.append("#ifndef C2PULSE\n")
+                    body_lines.append(f"    return (n > 0U && s[0] == 48U) ? ({ret_type}){ret_true} : ({ret_type}){ret_false};\n")
+                    body_lines.append("#else\n")
+                    body_lines.append(f"    return (n > 0U && s[0] == 47U) ? ({ret_type}){ret_true} : ({ret_type}){ret_false};\n")
+                    body_lines.append("#endif\n")
+                elif bshape == "HeaderMacroDiv":
+                    body_lines.append(f"    return (n > 0U && s[0] == (uint8_t)(46U + HDR_DELTA)) ? ({ret_type}){ret_true} : ({ret_type}){ret_false};\n")
+                elif bshape == "PurePalGuard":
+                    body_lines.append("#ifdef C2PULSE\n")
+                    body_lines.append("    _invariant(n <= s._length)\n")
+                    body_lines.append("#endif\n")
+                    body_lines.append(f"    return (n > 0U && s[0] == 47U) ? ({ret_type}){ret_true} : ({ret_type}){ret_false};\n")
+
+                fn_src = (
+                    f"{qual}{ret_type} {fn_name}(_array const uint8_t *s, size_t n)\n"
+                    "    _requires(n <= s._length)\n"
+                    "{\n"
+                    + "".join(body_lines)
+                    + "}\n"
+                )
+
+                tu_c = case_dir / "tu.c"
+                if hmode == "VerifiedHeader":
+                    hdr_h = case_hdr_dir / "kern.h"
+                    hdr_h.write_text("".join(preamble_lines) + fn_src, encoding="utf-8")
+                    tu_c.write_text(
+                        f'#include "kern.h"\n'
+                        f"{ret_type} call_{fn_name}(const uint8_t *s, size_t n) {{ return {fn_name}(s, n); }}\n",
+                        encoding="utf-8",
+                    )
+                    vdirs = [case_hdr_dir]
+                    expected_loc_file = str(hdr_h.resolve())
+                else:
+                    tu_c.write_text("".join(preamble_lines) + fn_src, encoding="utf-8")
+                    vdirs = []
+                    expected_loc_file = str(tu_c.resolve())
+
+                cflags = [f"-I{c2p_hdr_dir}", f"-I{case_hdr_dir}"]
+                if bkind in ("StdboolC11", "TypedefBoolDiv"):
+                    cflags.append("-std=c11")
+                if gmacro == "Defined":
+                    cflags.append("-DGUARD_SCALAR")
+
+                stderr_buf = _io.StringIO()
+                with _ctxlib.redirect_stderr(stderr_buf):
+                    res = pv.verify_file(
+                        tu_c,
+                        cflags,
+                        case_dir / "cache",
+                        verbose=True,
+                        use_cache=False,
+                        verify_headers=vdirs,
+                    )
+                fe = res["functions"][fn_name]
+                stderr_txt = stderr_buf.getvalue()
+
+                if bkind == "TypedefBoolDiv":
+                    assert fe["status"] == "unverified", f"TypedefBoolDiv MUST fail-closed: row={row} fe={fe}"
+                    assert fe["reason"] in (
+                        "c2pulse_ast_divergence",
+                        "c2pulse_preprocessed_body_mismatch",
+                    ), (row, fe)
+                    assert "diagnostic" in fe and expected_loc_file in fe["diagnostic"]["location"], (row, fe)
+                elif bshape in ("None", "PurePalGuard"):
+                    assert fe["status"] == "verified", f"expected verified: row={row} fe={fe}"
+                elif bshape in ("GuardAndNotC2P", "GuardOrC2P"):
+                    if gmacro == "Defined":
+                        assert fe["status"] == "verified", f"expected scalar/guarded verified: row={row} fe={fe}"
+                    else:
+                        assert fe["status"] == "unverified" and fe["reason"] == "c2pulse_preprocessor_divergence", (row, fe)
+                        diag = fe.get("diagnostic", {})
+                        assert diag.get("location", "").startswith(expected_loc_file + ":"), (row, diag)
+                        assert "GUARD_SCALAR" in diag.get("directive", ""), (row, diag)
+                        assert diag.get("macros", {}).get("GUARD_SCALAR") == "undefined", (row, diag)
+                        assert "GUARD_SCALAR=undefined" in stderr_txt and expected_loc_file in stderr_txt, (row, stderr_txt)
+                elif bshape == "DirectIfndef":
+                    assert fe["status"] == "unverified" and fe["reason"] == "c2pulse_preprocessor_divergence", (row, fe)
+                    diag = fe.get("diagnostic", {})
+                    assert diag.get("location", "").startswith(expected_loc_file + ":"), (row, diag)
+                    assert "#ifndef C2PULSE" in diag.get("directive", ""), (row, diag)
+                    if gmacro == "Defined":
+                        assert "GUARD_SCALAR=1" in diag.get("active_defines", []), (row, diag)
+                        assert "GUARD_SCALAR=1" in stderr_txt, (row, stderr_txt)
+                elif bshape == "HeaderMacroDiv":
+                    assert fe["status"] == "unverified" and fe["reason"] == "c2pulse_preprocessed_body_mismatch", (row, fe)
+                    diag = fe.get("diagnostic", {})
+                    assert diag.get("location", "").startswith(expected_loc_file + ":"), (row, diag)
+        finally:
+            pv.run_pal_and_fstar = orig_pal_fn3
+
+        # Review-driven soundness & point-in-time macro diagnostic regressions (M1, M2, M3, S1, -dD undef/redef)
+        sig_dir = td_path / "sig_soundness"
+        sig_dir.mkdir()
+        sig_c = sig_dir / "sig_cases.c"
+        sig_c.write_text(
+            '#include <stddef.h>\n'
+            '#include <stdint.h>\n'
+            '#include "pal.h"\n'
+            '#define REQ_STRONG _requires(n <= s._length && n == 0)\n'
+            'int m1_weak_req(_array const uint8_t *s, size_t n)\n'
+            '#ifdef C2PULSE\n'
+            '    REQ_STRONG\n'
+            '#else\n'
+            '    _requires(n <= s._length)\n'
+            '#endif\n'
+            '{ return n > 0U ? (int)s[0] : 0; }\n'
+            '\n'
+            'int m2_static_bound(\n'
+            '#ifdef C2PULSE\n'
+            '    _array const uint8_t s[static 1],\n'
+            '#else\n'
+            '    _array const uint8_t s[static 4096],\n'
+            '#endif\n'
+            '    size_t n) _requires(n <= s._length)\n'
+            '{ return n > 0U ? (int)s[0] : 0; }\n'
+            '\n'
+            'int m3_nonnull_sig(_array const uint8_t *s, size_t n, const uint8_t *p)\n'
+            '#ifdef C2PULSE\n'
+            '    __attribute__((nonnull(1)))\n'
+            '#else\n'
+            '    __attribute__((nonnull(1, 3)))\n'
+            '#endif\n'
+            '    _requires(n <= s._length)\n'
+            '{ (void)p; return n > 0U ? (int)s[0] : 0; }\n'
+            '\n'
+            'int s1_if1_req(_array const uint8_t *s, size_t n)\n'
+            '#if 1\n'
+            '    REQ_STRONG\n'
+            '#else\n'
+            '    _requires(n <= s._length)\n'
+            '#endif\n'
+            '{ return n > 0U ? (int)s[0] : 0; }\n'
+            '\n'
+            '#define POINT_G 1\n'
+            'int diag_point_1(_array const uint8_t *s, size_t n) _requires(n <= s._length) {\n'
+            '#if !defined(C2PULSE) && (POINT_G == 1)\n'
+            '    return n > 0U ? (int)s[0] + 1 : 1;\n'
+            '#else\n'
+            '    return n > 0U ? (int)s[0] : 0;\n'
+            '#endif\n'
+            '}\n'
+            '#undef POINT_G\n'
+            '#define POINT_G 2\n'
+            'int diag_point_2(_array const uint8_t *s, size_t n) _requires(n <= s._length) {\n'
+            '#if !defined(C2PULSE) && (POINT_G == 2)\n'
+            '    return n > 0U ? (int)s[0] + 2 : 2;\n'
+            '#else\n'
+            '    return n > 0U ? (int)s[0] : 0;\n'
+            '#endif\n'
+            '}\n'
+            '#undef POINT_G\n'
+            '\n'
+            '/* R2 regressions: comment-brace M1, split-head M2, digraph/comment M3, macro-sig S1, pop_macro */\n'
+            'int r2_m1_comment_brace(_array const uint8_t *s, size_t n, const uint8_t *p)\n'
+            '    _requires(n <= s._length) /* { */\n'
+            '#ifdef C2PULSE\n'
+            '    __attribute__((nonnull(1)))\n'
+            '#else\n'
+            '    __attribute__((nonnull(1, 3)))\n'
+            '#endif\n'
+            '{ (void)p; return n > 0U ? (int)s[0] : 0; }\n'
+            '\n'
+            '#if 1\n'
+            'int r2_m2_head_if1(_array const uint8_t *s, size_t n) REQ_STRONG\n'
+            '#else\n'
+            'int r2_m2_head_if1(_array const uint8_t *s, size_t n) _requires(n <= s._length)\n'
+            '#endif\n'
+            '{ return n > 0U ? (int)s[0] : 0; }\n'
+            '\n'
+            '#ifdef C2PULSE\n'
+            'int r2_m2_head_static(_array const uint8_t s[static 1], size_t n) _requires(n <= s._length)\n'
+            '#else\n'
+            'int r2_m2_head_static(_array const uint8_t s[static 4096], size_t n) _requires(n <= s._length)\n'
+            '#endif\n'
+            '{ return n > 0U ? (int)s[0] : 0; }\n'
+            '\n'
+            'int r2_m3_digraph_sig(_array const uint8_t *s, size_t n, const uint8_t *p)\n'
+            '    _requires(n <= s._length)\n'
+            '%:ifdef C2PULSE\n'
+            '    __attribute__((nonnull(1)))\n'
+            '%:else\n'
+            '    __attribute__((nonnull(1, 3)))\n'
+            '%:endif\n'
+            '{ (void)p; return n > 0U ? (int)s[0] : 0; }\n'
+            '\n'
+            '#ifdef C2PULSE\n'
+            '#define EXT_BND 1\n'
+            '#else\n'
+            '#define EXT_BND 4096\n'
+            '#endif\n'
+            'int r2_s1_macro_static(_array const uint8_t s[static EXT_BND], size_t n) _requires(n <= s._length)\n'
+            '{ return n > 0U ? (int)s[0] : 0; }\n'
+            '\n'
+            '#define POP_G 1\n'
+            '#pragma push_macro("POP_G")\n'
+            '#undef POP_G\n'
+            '#define POP_G 2\n'
+            '#pragma pop_macro("POP_G")\n'
+            'int r2_pop_macro(_array const uint8_t *s, size_t n) _requires(n <= s._length) {\n'
+            '#if !defined(C2PULSE) && (POP_G == 1)\n'
+            '    return n > 0U ? (int)s[0] + 1 : 1;\n'
+            '#else\n'
+            '    return n > 0U ? (int)s[0] : 0;\n'
+            '#endif\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        orig_pal_fn4 = pv.run_pal_and_fstar
+        pv.run_pal_and_fstar = lambda *a, **kw: (True, "mock-verified")
+        try:
+            sig_res = pv.verify_file(
+                sig_c, [f"-I{c2p_hdr_dir}"], sig_dir / "cache", verbose=False, use_cache=False
+            )["functions"]
+        finally:
+            pv.run_pal_and_fstar = orig_pal_fn4
+        assert sig_res["m1_weak_req"]["status"] == "unverified" and sig_res["m1_weak_req"]["reason"] == "c2pulse_preprocessor_divergence", sig_res["m1_weak_req"]
+        assert sig_res["m2_static_bound"]["status"] == "unverified" and sig_res["m2_static_bound"]["reason"] == "c2pulse_preprocessor_divergence", sig_res["m2_static_bound"]
+        assert sig_res["m3_nonnull_sig"]["status"] == "unverified" and sig_res["m3_nonnull_sig"]["reason"] == "c2pulse_preprocessor_divergence", sig_res["m3_nonnull_sig"]
+        assert sig_res["s1_if1_req"]["status"] == "unverified" and sig_res["s1_if1_req"]["reason"] == "signature_preprocessor_conditional", sig_res["s1_if1_req"]
+        assert sig_res["diag_point_1"]["status"] == "unverified" and sig_res["diag_point_1"]["diagnostic"]["macros"]["POINT_G"] == "defined(1)", sig_res["diag_point_1"]
+        assert sig_res["diag_point_2"]["status"] == "unverified" and sig_res["diag_point_2"]["diagnostic"]["macros"]["POINT_G"] == "defined(2)", sig_res["diag_point_2"]
+        assert sig_res["r2_m1_comment_brace"]["status"] == "unverified" and sig_res["r2_m1_comment_brace"]["reason"] == "c2pulse_preprocessor_divergence", sig_res["r2_m1_comment_brace"]
+        assert sig_res["r2_m2_head_if1"]["status"] == "unverified" and sig_res["r2_m2_head_if1"]["reason"] == "signature_preprocessor_conditional", sig_res["r2_m2_head_if1"]
+        assert sig_res["r2_m2_head_static"]["status"] == "unverified", sig_res["r2_m2_head_static"]
+        assert sig_res["r2_m3_digraph_sig"]["status"] == "unverified" and sig_res["r2_m3_digraph_sig"]["reason"] == "c2pulse_preprocessor_divergence", sig_res["r2_m3_digraph_sig"]
+        assert sig_res["r2_s1_macro_static"]["status"] == "unverified" and sig_res["r2_s1_macro_static"]["reason"] == "c2pulse_preprocessed_body_mismatch", sig_res["r2_s1_macro_static"]
+        assert sig_res["r2_pop_macro"]["status"] == "unverified" and sig_res["r2_pop_macro"]["diagnostic"]["macros"]["POP_G"] == "unknown", sig_res["r2_pop_macro"]
+        print(f"[PASS] C2PULSE preprocessor equivalence, signature soundness (M1-M3/S1/R2), & point-in-time macro diagnostics ({len(c2p_rows)} PICT + 12 regressions) verified")
+
     print("\nALL PORTABLE CI TESTS PASSED!")
     return 0
 

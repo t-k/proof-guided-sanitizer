@@ -28,7 +28,7 @@ Unverified C/C++ code and FFI boundaries keep **100% standard ASan + UBSan prote
 
 Note: for a fixed contract, the entry guard performs a constant number of checks per call, while `__asan_region_is_poisoned(ptr, bytes)` scans the corresponding ASan shadow range in bulk (linear in `bytes / 8`). Hoisting per-element checks out of inner loops removes sanitizer branches and restores `-O3` SIMD auto-vectorization.
 
-**Fail-Closed by Construction**: If a function has no PAL proof, fails F* verification (`--report_assumes error`), uses `_pal_admit`/`assume`, diverges under `#ifdef C2PULSE`, has untranslatable preconditions, or if any source/header/macro/ABI flag/HMAC signature mismatches at compile time, PGS automatically keeps **full standard ASan + UBSan** (or aborts compilation under `--pgs-strict`).
+**Fail-Closed by Construction**: If a function has no PAL proof, fails F* verification (`--report_assumes error`), uses `_pal_admit`/`assume`, diverges under `#ifdef C2PULSE` (including any non-PAL preprocessor conditional in the function signature; body-only conditionals that fold to identical preprocessed tokens, PAL-stripped AST, and referenced enums under the active flags are accepted), has untranslatable preconditions, or if any source/header/macro/ABI flag/HMAC signature mismatches at compile time, PGS automatically keeps **full standard ASan + UBSan** (or aborts compilation under `--pgs-strict`).
 
 ## Benchmarks (macOS arm64, Homebrew `clang` 22.1.8, `-O3`, median of 7 runs)
 

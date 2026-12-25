@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-25
+
+### Fixed
+- **Body-only `C2PULSE` preprocessor equivalence (`tools/pgs_verify.py`)**:
+  - Functions containing body-level `C2PULSE` conditionals such as `#if !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)` are no longer falsely rejected as `c2pulse_preprocessor_divergence` when the active build macros fold both build (without `-DC2PULSE`) and verification (`-DC2PULSE`) builds to identical preprocessed signature+body tokens, PAL-stripped Clang ASTs, and referenced enum closures. Non-equivalent configurations (such as libc fast paths without the scalar macro) remain fail-closed `unverified`.
+  - Normalized built-in `_Bool` vs `bool` type spelling drift in Clang AST JSON (`type` and `argType`) when `-std=c11` + `<stdbool.h>` is combined with `-DC2PULSE`, strictly gated on the absence of any user-defined `bool` `TypedefDecl`/`RecordDecl`/`EnumDecl` in both ASTs.
+- **Signature-level preprocessor & macro soundness hardening (`tools/pgs_verify.py`)**:
+  - Extracted function signature spans from Clang AST `CompoundStmt` byte offsets (immune to `{` inside comments/strings), normalized C translation phases 2-3 (line-splicing without extra spaces, comment stripping, and `%:` digraphs) when scanning directives, rejected non-PAL preprocessor conditionals and unmatched `#else`/`#endif` fragments in function signatures (preventing macro-hidden `_requires`, `[static N]`, or `nonnull` divergence), and extended `extract_pp_function_bodies` to compare preprocessed parameter lists and trailing attributes alongside function bodies.
+  - Bumped `VERIFIER_RULES_VERSION` to `pgs-verify-v4.1` to isolate verification caches (`schema_version: 4` remains backward-compatible).
+
+### Added
+- **Divergence location & point-in-time macro diagnostics (`tools/pgs_verify.py`)**:
+  - `c2pulse_*` and `signature_preprocessor_conditional` rejections now attach a structured `diagnostic` object (and print a summary under `-v`) reporting the exact `<file>:<line>`, preprocessor directive(s) (including sibling `#elif` branches), point-in-time macro states replayed from `clang -E -dD` (marking `#pragma pop_macro`-restored macros as `unknown` and ignoring `__has_*` queries / char literals), and effective `-D` command-line defines.
+- **PICT & regression coverage**:
+  - Added PICT 2-way model `models/pgs_c2pulse_equiv.pict` / `models/pgs_c2pulse_equiv.seed.tsv` (18 rows, 12 required cases) registered in `Makefile` and verified with signature-soundness and `-dD` point-in-time macro regressions in `tests/test_ci_portable.py`.
+
 ## [0.7.0] - 2026-12-22
 
 ### Changed

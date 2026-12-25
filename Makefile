@@ -78,6 +78,8 @@ pict:
 	pict-check models/pgs_pal_annotations.pict models/pgs_pal_annotations.seed.tsv build/pict/pgs_pal_annotations.tsv
 	pict models/pgs_strict_matrix.pict /e:models/pgs_strict_matrix.seed.tsv > build/pict/pgs_strict_matrix.tsv
 	pict-check models/pgs_strict_matrix.pict models/pgs_strict_matrix.seed.tsv build/pict/pgs_strict_matrix.tsv
+	pict models/pgs_c2pulse_equiv.pict /e:models/pgs_c2pulse_equiv.seed.tsv > build/pict/pgs_c2pulse_equiv.tsv
+	pict-check models/pgs_c2pulse_equiv.pict models/pgs_c2pulse_equiv.seed.tsv build/pict/pgs_c2pulse_equiv.tsv
 
 cbmc-rt:
 	PATH=/usr/bin:$$PATH cbmc -DPGS_NO_ASAN_LINK -Iruntime tests/cbmc_rt_harness.c runtime/pgs_rt.c \
