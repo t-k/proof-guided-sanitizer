@@ -952,7 +952,14 @@ def _is_supported_return_type(ret_qt: str, typedef_index: Dict[str, List[Dict[st
         if cur in SCALAR_TYPES or ("*" in cur and "(" not in cur):
             return True
         if cur.startswith("enum "):
-            return "(" not in cur or cur.startswith("enum (unnamed at ")
+            return "(" not in cur or cur.startswith(
+                (
+                    "enum (unnamed at ",
+                    "enum (unnamed enum at ",
+                    "enum (anonymous at ",
+                    "enum (anonymous enum at ",
+                )
+            )
         if cur in seen:
             return False
         seen.add(cur)
