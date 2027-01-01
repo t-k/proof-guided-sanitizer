@@ -24,6 +24,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pgs_cli import (  # noqa: E402
     ALL_VALUE_FLAGS,
+    effective_sanitizer_pp_flags,
+    pal_include_flags,
     compute_tu_sha256,
     extract_target_and_sysroot_flags,
     extract_warning_flags,
@@ -189,11 +191,11 @@ def preprocess_snapshot(
     if target_flags:
         cmd += target_flags
     snap_deps = build_dep_flags_for_snapshot(dep_flags, src_path, out_file)
-    pal_inc = [f"-I{PAL_ROOT}/examples"] if Path(PAL_ROOT, "examples").exists() else []
+    pal_inc = pal_include_flags(PAL_ROOT, pp_flags, [src_path])
     cmd += [
         "-E",
-        *pal_inc,
         *pp_flags,
+        *pal_inc,
         *abi_flags,
         *warn_flags,
         *snap_deps,
@@ -218,6 +220,7 @@ def compute_tu_mismatch_hint(
     pp_flags: List[str],
     abi_flags: List[str],
     actual_isysroot: Optional[str] = None,
+    actual_san_flags: Optional[List[str]] = None,
 ) -> Optional[str]:
     cert_entry = cert_files.get(str(src_real))
     if not isinstance(cert_entry, dict):
@@ -226,7 +229,7 @@ def compute_tu_mismatch_hint(
     if isinstance(expected_tu, str) and expected_tu and expected_tu != actual_tu_sha:
         try:
             return format_tu_mismatch_hint(
-                cert_entry, target_triple, pp_flags, abi_flags, actual_isysroot=actual_isysroot
+                cert_entry, target_triple, pp_flags, abi_flags, actual_isysroot=actual_isysroot, actual_san_flags=actual_san_flags
             )
         except Exception:
             return (
@@ -599,15 +602,18 @@ def _run_compile(
     finalize_stats,
 ) -> int:
 
+    def with_pal_includes():
+        inc = pal_include_flags(PAL_ROOT, clang_args, [Path(x) for x in c_sources + cxx_sources + other_sources])
+        pos = clang_args.index("--") if "--" in clang_args else len(clang_args)
+        return clang_args[:pos] + inc + clang_args[pos:]
+
     # Dedicated path for -E / -M / -MM / -fsyntax-only: invoke Clang directly without
     # PGS pass or .i snapshotting so stdout/depfiles match plain Clang identically!
     if preprocess_only:
         cmd = [compiler_bin]
         if sdk:
             cmd += ["-isysroot", sdk]
-        if Path(PAL_ROOT, "examples").exists():
-            cmd += [f"-I{PAL_ROOT}/examples"]
-        cmd += clang_args
+        cmd += with_pal_includes()
         if pgs_verbose:
             print("[pgs-cc:preprocess]", " ".join(cmd), file=sys.stderr)
         return subprocess.run(cmd).returncode
@@ -635,7 +641,12 @@ def _run_compile(
 
     # Ensure ASan is enabled whenever PGS pass is active (fail-closed if user omitted address).
     has_sanitize = len(sanitize_values) > 0
-    asan_enabled = (not has_sanitize) or ("address" in sanitize_values)
+    san_pp_flags = effective_sanitizer_pp_flags(clang_args)
+    asan_enabled = False
+    for flag in san_pp_flags:
+        kinds = flag.split("=", 1)[1].split(",")
+        if "address" in kinds or "all" in kinds:
+            asan_enabled = flag.startswith("-fsanitize=")
     if not asan_enabled:
         if pgs_strict:
             print(
@@ -664,7 +675,7 @@ def _run_compile(
                 vcmd += ["--verify-headers", hdir]
             if pgs_verbose:
                 vcmd.append("-v")
-            vcmd += [*c_sources, "--", *pp_flags, *abi_flags, *target_flags]
+            vcmd += [*c_sources, "--", *pp_flags, *san_pp_flags, *abi_flags, *target_flags]
             if user_isysroot is not None:
                 vcmd += ["-isysroot", user_isysroot]
             vres = subprocess.run(vcmd)
@@ -713,7 +724,7 @@ def _run_compile(
                 snap_i = td / (src_real.stem + ".i")
                 rc, tu_sha, err = preprocess_snapshot(
                     src_real,
-                    pp_flags,
+                    [*pp_flags, *san_pp_flags],
                     abi_flags,
                     warn_flags,
                     dep_flags,
@@ -728,7 +739,7 @@ def _run_compile(
                     sys.stderr.write(err)
                     return rc
                 mismatch_hint = compute_tu_mismatch_hint(
-                    cert_files, src_real, tu_sha, target_triple, pp_flags, abi_flags, actual_isysroot=snap_sdk
+                    cert_files, src_real, tu_sha, target_triple, pp_flags, abi_flags, actual_isysroot=snap_sdk, actual_san_flags=san_pp_flags
                 )
                 compile_i_args = strip_lang_flags(strip_pp_only_flags(clang_no_dep), all_lang=True)
                 replaced_args = [
@@ -790,7 +801,7 @@ def _run_compile(
                     tu_out = src_real.stem + out_ext
                     rc, tu_sha, err = preprocess_snapshot(
                         src_real,
-                        pp_flags,
+                        [*pp_flags, *san_pp_flags],
                         abi_flags,
                         warn_flags,
                         dep_flags,
@@ -810,7 +821,7 @@ def _run_compile(
                         sys.stderr.write(err)
                         return rc
                     mismatch_hint = compute_tu_mismatch_hint(
-                        cert_files, src_real, tu_sha, target_triple, pp_flags, abi_flags, actual_isysroot=snap_sdk
+                        cert_files, src_real, tu_sha, target_triple, pp_flags, abi_flags, actual_isysroot=snap_sdk, actual_san_flags=san_pp_flags
                     )
                     st_file_c: Optional[str] = None
                     if pgs_stats:
@@ -881,7 +892,7 @@ def _run_compile(
                     snap_i = td / f"tu_{idx}_{src_real.stem}.i"
                     rc, tu_sha, err = preprocess_snapshot(
                         src_real,
-                        pp_flags,
+                        [*pp_flags, *san_pp_flags],
                         abi_flags,
                         warn_flags,
                         dep_flags if len(c_sources) == 1 else [],
@@ -901,7 +912,7 @@ def _run_compile(
                         sys.stderr.write(err)
                         return rc
                     mismatch_hint = compute_tu_mismatch_hint(
-                        cert_files, src_real, tu_sha, target_triple, pp_flags, abi_flags, actual_isysroot=snap_sdk
+                        cert_files, src_real, tu_sha, target_triple, pp_flags, abi_flags, actual_isysroot=snap_sdk, actual_san_flags=san_pp_flags
                     )
                     st_file: Optional[str] = None
                     if pgs_stats and is_in_cert:
@@ -927,9 +938,7 @@ def _run_compile(
                     if sdk:
                         ccmd += ["-isysroot", sdk]
                     ccmd += base_san_flags
-                    if Path(PAL_ROOT, "examples").exists():
-                        ccmd += [f"-I{PAL_ROOT}/examples"]
-                    ccmd += non_source_flags + ["-c", src, "-o", str(obj_out)]
+                    ccmd += non_source_flags + pal_include_flags(PAL_ROOT, non_source_flags, [Path(src)]) + ["-c", src, "-o", str(obj_out)]
                     cenv = build_pass_env()
 
                 if pgs_verbose:
@@ -1017,8 +1026,8 @@ def _run_compile(
                     [LLVM_CLANG]
                     + (["-isysroot", sdk] if sdk else [])
                     + base_san_flags
-                    + [f"-I{PAL_ROOT}/examples"]
                     + non_src_flags
+                    + pal_include_flags(PAL_ROOT, non_src_flags, [Path(src)])
                     + ["-c", src, "-o", str(obj_out)]
                 )
                 cres = subprocess.run(ccmd)
@@ -1056,8 +1065,6 @@ def _run_compile(
         if sdk:
             cmd += ["-isysroot", sdk]
         cmd += base_san_flags
-        if Path(PAL_ROOT, "examples").exists():
-            cmd += [f"-I{PAL_ROOT}/examples"]
         cenv = build_pass_env()
         fb_st_path: Optional[Path] = None
         if plugin_ok and pgs_cert and not is_object_only_link:
@@ -1070,7 +1077,7 @@ def _run_compile(
                 stats_file=str(fb_st_path) if fb_st_path else None,
                 strict=pgs_strict,
             )
-        cmd += clang_args
+        cmd += with_pal_includes()
         if not compile_only and rt_ok:
             cmd.append(RT_LIB)
         if pgs_verbose:

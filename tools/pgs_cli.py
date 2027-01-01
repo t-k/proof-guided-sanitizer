@@ -6,6 +6,7 @@ and separated (-I foo, -D FOO, -U FOO, -isystem dir, -include file, -std=...)
 preprocessor/ABI/dependency/linker flags and raw .i TU SHA-256 hashing identically.
 """
 
+from pathlib import Path
 import hashlib
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -16,6 +17,8 @@ ABI_FLAG_PREFIXES = (
     "-fshort-wchar",
     "-funsigned-char",
     "-fsigned-char",
+    "-fno-signed-char",
+    "-fno-unsigned-char",
     "-fstrict-aliasing",
     "-fno-strict-aliasing",
     "-m32",
@@ -110,6 +113,54 @@ ALL_VALUE_FLAGS = tuple(dict.fromkeys((*PP_VALUE_FLAGS, *DEP_VALUE_FLAGS, *LINK_
 
 # Clang/GCC preprocessor linemarker: `# <line> "<file>" [flags...]`
 _LINEMARKER_RE = re.compile(r'^# \d+ "(?:[^"\\]|\\.)*"(?: [1-4])*$')
+
+
+def _flag_groups(flags: List[str]):
+    i = 0
+    while i < len(flags):
+        end = i + (2 if flags[i] in ALL_VALUE_FLAGS else 1)
+        yield flags[i:end]
+        i = end
+
+
+def extract_sanitizer_pp_flags(flags: List[str]) -> List[str]:
+    return [g[0] for g in _flag_groups(flags) if g[0].startswith(("-fsanitize=", "-fno-sanitize="))]
+
+
+def effective_sanitizer_pp_flags(flags: List[str]) -> List[str]:
+    result = extract_sanitizer_pp_flags(flags)
+    if not any(flag.startswith("-fsanitize=") for flag in result):
+        result.insert(0, "-fsanitize=address,undefined")
+    return result
+
+
+def _include_dir(group, prefixes):
+    flag = group[0]
+    if flag in ALL_VALUE_FLAGS:
+        return group[1] if flag in prefixes and len(group) == 2 else None
+    return next((flag[len(p):] for p in prefixes if flag.startswith(p)), None)
+
+
+def pal_include_flags(pal_root: str, user_flags: List[str], src_paths: Optional[List[Path]] = None) -> List[str]:
+    if not Path(pal_root, "examples").exists():
+        return []
+    dirs = []  # Quote-only paths cannot supply <pal.h> for every translation unit.
+    for group in _flag_groups(user_flags):
+        directory = _include_dir(group, ("-I", "-isystem-after", "-isystem", "-idirafter"))
+        if directory is not None:
+            dirs.append(Path(directory))
+    return [] if any((d / "pal.h").is_file() for d in dirs) else [f"-I{pal_root}/examples"]
+
+
+def rewrite_iquote_for_pal(flags: List[str]) -> Tuple[List[str], bool]:
+    quotes, other = [], []
+    for group in _flag_groups(flags):
+        directory = _include_dir(group, ("-iquote",))
+        if directory is None:
+            other.extend(group)
+        else:
+            quotes.extend(["-I", directory])
+    return quotes + other, bool(quotes)
 
 
 def extract_abi_flags(flags: List[str]) -> List[str]:
@@ -650,6 +701,7 @@ def format_tu_mismatch_hint(
     actual_pp_flags: List[str],
     actual_abi_flags: List[str],
     actual_isysroot: Optional[str] = None,
+    actual_san_flags: Optional[List[str]] = None,
 ) -> str:
     """
     Build an actionable diagnostic hint explaining likely causes of a TU SHA-256 mismatch
@@ -657,6 +709,8 @@ def format_tu_mismatch_hint(
     """
     hints: List[str] = []
 
+    if actual_san_flags is not None and cert_entry.get("san_flags", actual_san_flags) != actual_san_flags:
+        hints.append("sanitizer flags differ")
     cert_triple = cert_entry.get("target_triple")
     if isinstance(cert_triple, str) and cert_triple and cert_triple != actual_triple:
         hints.append(f"target triple differs (cert={cert_triple}, compile={actual_triple})")

@@ -9,6 +9,7 @@ pgs-cert.json certificate for libPgsPass.dylib.
 """
 
 import argparse
+import ast
 import hashlib
 import hmac
 import json
@@ -17,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -25,6 +27,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pgs_cli import (  # noqa: E402
     ABI_FLAG_PREFIXES,
     ALL_VALUE_FLAGS,
+    effective_sanitizer_pp_flags,
+    pal_include_flags,
+    rewrite_iquote_for_pal,
     compute_tu_sha256,
     extract_effective_std,
     extract_target_and_sysroot_flags,
@@ -50,7 +55,7 @@ PULSE_EQUIV_ROOT = os.environ.get(
     "PULSE_EQUIV_ROOT", os.path.expanduser("~/work/pulse-equiv")
 )
 
-VERIFIER_RULES_VERSION = "pgs-verify-v4.1"
+VERIFIER_RULES_VERSION = "pgs-verify-v4.2"
 CERT_INT64_MIN = -(1 << 63)
 CERT_INT64_MAX = (1 << 63) - 1
 
@@ -82,10 +87,10 @@ STD_INT_LIMITS: Dict[str, int] = {
 }
 
 # LP64 arm64/x86_64 C scalar type layout: (size, align, is_signed)
-SCALAR_TYPES: Dict[str, Tuple[int, int, bool]] = {
+SCALAR_TYPES: Dict[str, Tuple[int, int, Optional[bool]]] = {
     "_Bool": (1, 1, False),
     "bool": (1, 1, False),
-    "char": (1, 1, True),
+    "char": (1, 1, None),
     "signed char": (1, 1, True),
     "unsigned char": (1, 1, False),
     "int8_t": (1, 1, True),
@@ -128,6 +133,7 @@ PAL_INDICATOR_ANNOTATIONS = {
     "pal-total",
     "pal-nullable",
     "pal-mutable",
+    "pal-out",
 }
 ALLOWED_FN_ANNOTATIONS = {
     "pal-requires",
@@ -141,6 +147,7 @@ ALLOWED_PARAM_ANNOTATIONS = {
     "pal-array",
     "pal-arrayptr",
     "pal-mutable",
+    "pal-out",
     "pal-nullable",
 }
 ALLOWED_BODY_ANNOTATIONS = {
@@ -220,9 +227,9 @@ def dump_record_layouts(
         os.devnull,
         "-Xclang",
         "-fdump-record-layouts",
-        f"-I{PAL_ROOT}/examples",
         *(["-DC2PULSE"] if with_c2pulse else []),
         *extra_flags,
+        *pal_include_flags(PAL_ROOT, extra_flags, [src_path]),
         str(src_path),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -237,11 +244,11 @@ def dump_record_layouts(
             i += 1
             if i >= len(lines):
                 break
-            m_hdr = re.match(r"^\s*0\s*\|\s*struct\s+([A-Za-z_]\w*)\s*$", lines[i])
+            m_hdr = re.match(r"^\s*0\s*\|\s*(struct\s+)?([A-Za-z_]\w*)\s*$", lines[i])
             if not m_hdr:
                 i += 1
                 continue
-            sname = m_hdr.group(1)
+            sname = ("" if m_hdr.group(1) else "typedef:") + m_hdr.group(2)
             fields: Dict[str, Dict[str, Any]] = {}
             sz = 0
             al = 0
@@ -323,7 +330,7 @@ def parse_pointer_type(
             sz, al, _ = SCALAR_TYPES[base]
             return (is_const, sz, al, None)
         if record_layouts:
-            sname = base[7:].strip() if base.startswith("struct ") else base
+            sname = base[7:].strip() if base.startswith("struct ") else f"typedef:{base}"
             if sname in record_layouts:
                 rl = record_layouts[sname]
                 return (is_const, rl["sizeof"], rl["align"], sname)
@@ -403,11 +410,10 @@ def preprocess_tu_bytes(
         cmd += ["-isysroot", sdk]
     if target_flags:
         cmd += target_flags
-    pal_inc = [f"-I{PAL_ROOT}/examples"] if Path(PAL_ROOT, "examples").exists() else []
-    cmd += ["-E", *pal_inc]
+    cmd += ["-E"]
     if with_c2pulse:
         cmd.append("-DC2PULSE")
-    cmd += [*extra_flags, str(src_path)]
+    cmd += [*extra_flags, *pal_include_flags(PAL_ROOT, extra_flags, [src_path]), str(src_path)]
     res = subprocess.run(cmd, capture_output=True)
     if res.returncode != 0:
         raise RuntimeError(
@@ -433,8 +439,7 @@ def preprocess_dD_lines(
         cmd += ["-isysroot", sdk]
     if target_flags:
         cmd += target_flags
-    pal_inc = [f"-I{PAL_ROOT}/examples"] if Path(PAL_ROOT, "examples").exists() else []
-    cmd += ["-E", "-dD", *pal_inc, *extra_flags, str(src_path)]
+    cmd += ["-E", "-dD", *extra_flags, *pal_include_flags(PAL_ROOT, extra_flags, [src_path]), str(src_path)]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         return None
@@ -446,13 +451,14 @@ def get_macros_at_location(
     target_file: str,
     target_line: int,
     target_source: Optional[str] = None,
+    *, fallback_final: bool = False,
 ) -> Optional[Dict[str, Optional[str]]]:
     """
     Replay `#define` / `#undef` events from `clang -E -dD` output up to `(target_file, target_line)`
     and return the macro table active immediately before `target_line` is evaluated.
     Macros affected by `#pragma pop_macro(...)` in `target_source` before `target_line` are
     marked `None` (`unknown`) until subsequently redefined or undefined.
-    Returns None if the location cannot be tracked reliably (callers report `unknown`).
+    With fallback_final, retain function-like signatures and use the final table if unmapped.
     """
     if dd_lines is None:
         return None
@@ -511,7 +517,11 @@ def get_macros_at_location(
         if line.startswith("#"):
             m_def = def_re.match(line)
             if m_def:
-                macros[m_def.group(1)] = (m_def.group(2) or "").strip()
+                value = (m_def.group(2) or "").strip()
+                if fallback_final and line[m_def.end(1):].startswith("("):
+                    # Preserve the parameter list for integer suffix constructors.
+                    value = line[m_def.end(1):]
+                macros[m_def.group(1)] = value
             else:
                 m_undef = undef_re.match(line)
                 if m_undef:
@@ -521,7 +531,7 @@ def get_macros_at_location(
                     if m_pop:
                         macros[m_pop.group(1)] = None
         cur_line += 1
-    return None
+    return macros if fallback_final else None
 
 
 def extract_cli_defines(extra_flags: List[str]) -> List[str]:
@@ -603,17 +613,22 @@ _C_TOKEN_RE = re.compile(
 )
 
 
+def _normalize_bool_tokens(tokens):
+    return "\x00".join("bool" if t == "_Bool" else t for t in tokens.split("\x00"))
+
+
 def normalize_c_tokens(s: str) -> str:
     """Tokenize C code while preserving string/char literal contents and operator token boundaries."""
     return "\x00".join(_C_TOKEN_RE.findall(s))
 
 
-def extract_pp_function_bodies(pp_text: str, fn_names: Set[str]) -> Dict[str, str]:
+def extract_pp_function_bodies(pp_text: str, fn_names: Set[str], include_prefix: bool = False) -> Dict[str, str]:
     """
-    Extract normalized preprocessed body '{...}' for each named top-level function definition.
+    Extract normalized tokens from each function name through its body, optionally including leading attributes.
     Scans only at brace depth 0 with balanced-parenthesis matching so calls inside control-flow
     statements (e.g. `if (fn(x)) { ... }` before a forward-declared definition) are never matched.
     """
+    prefix_start = 0
     bodies: Dict[str, str] = {}
     if not fn_names:
         return bodies
@@ -726,13 +741,15 @@ def extract_pp_function_bodies(pp_text: str, fn_names: Set[str]) -> Dict[str, st
             i += 1
             continue
 
+        if brace_depth == 0 and ch == ";":
+            prefix_start = i + 1
         if brace_depth == 0 and (ch.isalpha() or ch == "_"):
             start = i
             i += 1
             while i < n and (pp_text[i].isalnum() or pp_text[i] == "_"):
                 i += 1
             ident = pp_text[start:i]
-            if ident in fn_names and ident not in bodies:
+            if include_prefix or (ident in fn_names and ident not in bodies):
                 p = _skip_ws_and_comments(i)
                 if p < n and pp_text[p] == "(":
                     after_params = _match_balanced_parens(p)
@@ -757,7 +774,9 @@ def extract_pp_function_bodies(pp_text: str, fn_names: Set[str]) -> Dict[str, st
                         if q != -1 and q < n and pp_text[q] == "{":
                             end_idx = _find_matching_brace(pp_text, q)
                             if end_idx > 0:
-                                bodies[ident] = normalize_c_tokens(pp_text[start:end_idx])
+                                if ident in fn_names and ident not in bodies:
+                                    bodies[ident] = normalize_c_tokens(pp_text[prefix_start if include_prefix else start:end_idx])
+                                prefix_start = end_idx
                                 i = end_idx
                                 continue
             continue
@@ -765,12 +784,29 @@ def extract_pp_function_bodies(pp_text: str, fn_names: Set[str]) -> Dict[str, st
     return bodies
 
 
-def int_type_bounds(qual_type: str, desugared: str) -> Optional[Tuple[int, int, bool]]:
+def _detect_char_is_signed(target_flags, abi_flags, isysroot) -> Optional[bool]:
+    sdk = isysroot if isysroot is not None else get_macos_sdk()
+    cmd = [LLVM_CLANG, *(["-isysroot", sdk] if sdk else []), *target_flags, *abi_flags,
+           "-dM", "-E", "-x", "c", "/dev/null"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError:
+        return None
+    if res.returncode:
+        return None
+    return "#define __CHAR_UNSIGNED__ 1" not in res.stdout.splitlines()
+
+
+def int_type_bounds(qual_type: str, desugared: str, char_is_signed: Optional[bool] = None) -> Optional[Tuple[int, int, bool]]:
     """Returns (min_val, max_val, is_signed) for known C integer types."""
     for candidate in (qual_type, desugared):
         base = strip_qualifiers(candidate)
         if base in SCALAR_TYPES and base not in ("float", "double"):
             sz, _, is_signed = SCALAR_TYPES[base]
+            if base == "char":
+                if char_is_signed is None:
+                    return None
+                is_signed = char_is_signed
             bits = sz * 8
             if is_signed:
                 return (-(1 << (bits - 1)), (1 << (bits - 1)) - 1, True)
@@ -907,6 +943,91 @@ def parse_int_const(tok: str) -> Optional[int]:
     except ValueError:
         return None
     return sign * val
+
+
+def _is_supported_return_type(ret_qt: str, typedef_index: Dict[str, List[Dict[str, Any]]]) -> bool:
+    cur = strip_qualifiers(ret_qt)
+    seen = set()
+    while cur and cur != "void":
+        if cur in SCALAR_TYPES or ("*" in cur and "(" not in cur):
+            return True
+        if cur.startswith("enum "):
+            return "(" not in cur or cur.startswith("enum (unnamed at ")
+        if cur in seen:
+            return False
+        seen.add(cur)
+        definitions = set()
+        for td in typedef_index.get(cur, []):
+            typ = td.get("type", {})
+            underlying = typ.get("desugaredQualType")
+            if not underlying or underlying == cur:
+                underlying = typ.get("qualType")
+            if not underlying:
+                return False
+            definitions.add(strip_qualifiers(underlying))
+        if len(definitions) != 1:
+            return False
+        cur = definitions.pop()
+    return True
+
+
+def _is_unsigned_c_literal(tok: str, val: int) -> bool:
+    if tok in {"UINT8_MAX", "UINT16_MAX", "UINT32_MAX", "UINT_MAX", "ULONG_MAX",
+               "UINT64_MAX", "SIZE_MAX", "UINTPTR_MAX"} or re.search(r"[uU][lL]*$", tok):
+        return True
+    return bool(re.match(r"-?0[xXbB0-9]", tok)) and (0x80000000 <= abs(val) <= 0xffffffff or abs(val) >= 1 << 63)
+
+
+def _offset_comparison(expr: str, params: Dict[str, Dict[str, Any]]) -> Optional[Tuple[str, str, str, int]]:
+    """Normalize one binary sum/difference to lhs op rhs + offset over integers."""
+    parts = re.fullmatch(r"(.+?)\s*(<=|>=|==|!=|<|>)\s*(.+)", expr)
+    if not parts:
+        return None
+    left, op, right = parts.groups()
+    atom = r"(?:[A-Za-z_]\w*\._length|\w+)"
+    binary = rf"({atom})\s*([+-])\s*({atom})"
+    match = re.fullmatch(binary, left)
+    binary_on_left = match is not None
+    if not match:
+        match = re.fullmatch(binary, right)
+        right, op = left, invert_op(op)
+    if not match or not re.fullmatch(atom, right):
+        return None
+    x, sign, y = match.groups()
+    # Reject directions where wrapping can turn a true wrapper check into false.
+    length = any(t.endswith("._length") for t in (x, y, right))
+    operands = [params[t] for t in (x, y, right) if t in params]
+    if not length and any(not p.get("is_signed") for p in operands):
+        if op not in ((">=", ">", "==") if sign == "-" else ("<=", "<", "==")):
+            return None
+    # x - y op c  <=>  x op y + c. Keep length on the left.
+    if sign == "-" and x.endswith("._length"):
+        lhs, rhs, literal = x, y, right
+        if y not in params:
+            rhs, literal = right, y
+        factor = 1
+    elif sign == "-" and y in params:
+        # x - y op c  <=>  y inverse(op) x - c.
+        lhs, rhs, literal, op, factor = y, x, right, invert_op(op), -1
+    else:
+        if sign == "+" and x not in params:
+            x, y = y, x
+        if (sign == "+" and op == "==" and x in params and right in params
+                and params[x].get("is_signed") is False
+                and params[x].get("max_val", -1) < params[right].get("max_val", 0)):
+            return None
+        lhs, rhs, literal, op = right, x, y, invert_op(op)
+        factor = 1 if sign == "+" else -1
+        if binary_on_left and not lhs.endswith("._length"):
+            lhs, rhs, op, factor = rhs, lhs, invert_op(op), -factor
+    if re.search(r"[uUlL]$", literal):
+        return None
+    c = None if literal in params else parse_int_const(literal)
+    if c is None or not 0 <= c <= CERT_INT64_MAX:
+        return None
+    if not length and any(p.get("is_signed") for p in operands) and _is_unsigned_c_literal(literal, c):
+        return None
+    return lhs, op, rhs, factor * c
 
 
 def invert_op(op: str) -> str:
@@ -1757,7 +1878,7 @@ def _audit_record_closure_no_unchecked_ptrs(
 
 def audit_struct_fields_for_params(
     params: List[Dict[str, Any]],
-    array_len_map: Dict[str, List[Tuple[str, int, int]]],
+    array_len_map: Dict[str, List[Tuple[str, int, int, int]]],
     member_regions: List[Dict[str, Any]],
     record_index: Dict[str, List[Dict[str, Any]]],
     typedef_index: Dict[str, List[Dict[str, Any]]],
@@ -1777,6 +1898,8 @@ def audit_struct_fields_for_params(
             continue
         sname = p["struct_name"]
         pidx = p["index"]
+        if p.get("is_out") and pidx in member_deref_params:
+            return f"out_struct_with_member_region:{p['name']}"
         if p["is_nullable"] and pidx in member_deref_params:
             return f"nullable_struct_with_member_region:{p['name']}"
         is_single_nonnull_struct = (
@@ -1841,7 +1964,6 @@ def run_clang_ast(
         cmd += ["-isysroot", sdk]
     if target_flags:
         cmd += target_flags
-    pal_inc = [f"-I{PAL_ROOT}/examples"] if Path(PAL_ROOT, "examples").exists() else []
     cmd += [
         "-fsyntax-only",
         "-Xclang",
@@ -1850,8 +1972,8 @@ def run_clang_ast(
     if with_c2pulse:
         cmd.append("-DC2PULSE")
     cmd += [
-        *pal_inc,
         *extra_flags,
+        *pal_include_flags(PAL_ROOT, extra_flags, [src_path]),
         str(src_path),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -2258,6 +2380,7 @@ def run_pal_and_fstar(
     cache_root: Path,
     tu_sha: str,
     tool_fp: str,
+    raw_inputs_sha: str,
     use_cache: bool = True,
     target_triple: str = "",
     default_triple: str = "",
@@ -2279,6 +2402,7 @@ def run_pal_and_fstar(
         {
             "rules_version": VERIFIER_RULES_VERSION,
             "tu_sha": tu_sha,
+            "raw_inputs_sha": raw_inputs_sha,
             "tool_fp": tool_fp,
             "funcs": sorted(func_names),
             "flags": extra_flags,
@@ -2314,10 +2438,9 @@ def run_pal_and_fstar(
             PAL_BIN,
             "-q",
             "--portable",
-            "-I",
-            f"{PAL_ROOT}/examples",
             "-DC2PULSE",
         ]
+        extra_flags, _ = rewrite_iquote_for_pal(extra_flags)
         for fn in func_names:
             pal_cmd += ["--only-function", fn]
         # Forward supported flags (-I, -D, -include -> --include) to pal; fail-closed on unsupported PP flags.
@@ -2349,6 +2472,8 @@ def run_pal_and_fstar(
             if fl.startswith(ABI_FLAG_PREFIXES):
                 return False, f"unsupported ABI flag for PAL verification: {fl}"
             return False, f"unsupported preprocessor flag for PAL verification: {fl}"
+        if pal_include_flags(PAL_ROOT, extra_flags, [src_path]):
+            pal_cmd += ["-I", f"{PAL_ROOT}/examples"]
         pal_cmd += [str(src_path), "-o", str(pulse_dir)]
 
         pal_res = subprocess.run(pal_cmd, capture_output=True, text=True)
@@ -2740,6 +2865,187 @@ def _enum_closure_matches(
     return True
 
 
+def _file_decls(ast, enums, *, strip_field_annotations=False):
+    result = {("EnumConstantDecl", name): nodes for name, nodes in enums.items()}
+    tags = {}
+
+    def walk(node):
+        yield node
+        for child in node.get("inner", []):
+            yield from walk(child)
+
+    for node in walk(ast):
+        kind = node.get("kind")
+        if kind in ("RecordDecl", "EnumDecl") and "id" in node:
+            canon = _canonicalize_ast_strip_pal if strip_field_annotations else _canonicalize_ast_node
+            tags[node["id"]] = canon(node)
+            if node.get("name"):
+                result.setdefault((kind, node["name"]), []).append(tags[node["id"]])
+    for decl in ast.get("inner", []):
+        kind, name = decl.get("kind"), decl.get("name")
+        if name and kind in ("VarDecl", "TypedefDecl"):
+            entry = _canonicalize_ast_node(decl)
+            if kind == "TypedefDecl":
+                entry["resolvedTags"] = [tags[ref] for child in walk(decl)
+                                         for ref in [child.get("decl", {}).get("id")] if ref in tags]
+            result.setdefault((kind, name), []).append(entry)
+    return result
+
+
+def _referenced_decls_match(fn_ast, decls_a, decls_b, layouts_a, layouts_b, normalize_bool=False) -> bool:
+    """Follow references through initializers, field types and typedef chains."""
+    pending = set()
+    visited = set()
+
+    def collect(node):
+        if isinstance(node, list):
+            for child in node:
+                collect(child)
+        elif isinstance(node, dict):
+            tag = node.get("decl", {})
+            if tag.get("kind") in ("RecordDecl", "EnumDecl") and tag.get("name"):
+                pending.add((tag["kind"], tag["name"]))
+            ref = node.get("referencedDecl", {})
+            if ref.get("kind") in ("VarDecl", "EnumConstantDecl"):
+                pending.add((ref["kind"], ref.get("name")))
+            for key, value in node.items():
+                if key in ("qualType", "desugaredQualType"):
+                    for name in re.findall(r"\b(?:struct|union)\s+(\w+)", value):
+                        pending.add(("RecordDecl", name))
+                    for name in re.findall(r"\benum\s+(\w+)", value):
+                        pending.add(("EnumDecl", name))
+                    for name in re.findall(r"\b[A-Za-z_]\w*", value):
+                        pending.add(("TypedefDecl", name))
+                else:
+                    collect(value)
+
+    collect(fn_ast)
+    while pending:
+        key = pending.pop()
+        if key in visited:
+            continue
+        visited.add(key)
+        left, right = decls_a.get(key), decls_b.get(key)
+        if normalize_bool:
+            left, right = (_canonicalize_ast_node(v, True) for v in (left, right))
+        if left != right:
+            return False
+        if left is not None:
+            if key[0] in ("RecordDecl", "TypedefDecl") and layouts_a.get(key[1]) != layouts_b.get(key[1]):
+                return False
+            collect(left)
+    return True
+
+
+def _raw_input_paths(src_path, configurations, target_flags, isysroot):
+    # Clang dependency output names physical files even after #line remapping.
+    paths = {src_path.resolve(strict=True)}
+    for flags, pulse in configurations:
+        deps = preprocess_tu_bytes(src_path, [*flags, "-M", "-MT", "pgs", "-MF", "-"],
+                                   pulse, target_flags, isysroot)
+        if not deps.startswith(b"pgs:"):
+            raise RuntimeError("missing Clang dependency list")
+        names = deps[4:].replace(b"\\\n", b" ")
+        for token in re.findall(rb"(?:\\.|[^\s\\])+", names):
+            raw = re.sub(rb"\\([ #\t\\])", rb"\1", token).replace(b"$$", b"$")
+            path = Path(os.fsdecode(raw)).resolve(strict=True)
+            if stat.S_ISREG(path.stat().st_mode):
+                paths.add(path)
+    return paths
+
+
+def _compute_raw_inputs_sha256(paths) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        for data in (os.fsencode(path), path.read_bytes()):
+            digest.update(len(data).to_bytes(8, "big"))
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def _limit_matches(macros: Optional[Dict[str, Optional[str]]], token: str) -> bool:
+    if macros is None:
+        return False
+    if token not in macros:
+        return True
+
+    def evaluate(node):
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = evaluate(node.operand)
+            return -value if isinstance(node.op, ast.USub) else value
+        if isinstance(node, ast.BinOp):
+            a, b = evaluate(node.left), evaluate(node.right)
+            if isinstance(node.op, ast.Add):
+                return a + b
+            if isinstance(node.op, ast.Sub):
+                return a - b
+            if isinstance(node.op, ast.Mult):
+                return a * b
+        raise ValueError
+
+    expr = token
+    seen = set()
+    identifier = re.compile(r"\b[A-Za-z_]\w*\b")
+
+    def constructor(match):
+        definition = macros.get(match[1]) or ""
+        if not re.fullmatch(r"\((\w+)\)\s*\(\s*\1\s*##\s*[uUlL]+\s*\)", definition):
+            return match[0]
+        return match[2]
+
+    for _ in range(16):
+        expr = re.sub(r"\b(\w+_C)\s*\(\s*([0-9]+)\s*\)", constructor, expr)
+        if expr in seen:
+            return False
+        seen.add(expr)
+
+        def expand(match):
+            value = macros.get(match.group())
+            if not value or len(value) > 4096:
+                raise ValueError
+            return " " + value + " "
+        try:
+            expr = identifier.sub(expand, expr).strip()
+        except ValueError:
+            return False
+        if len(expr) > 4096:
+            return False
+        if not identifier.search(expr):
+            break
+    else:
+        return False
+    expr = re.sub(r"\b(0[xX][0-9a-fA-F]+|[0-9]+)[uUlL]+\b", r"\1", expr)
+    if not re.fullmatch(r"[0-9a-fA-FxX()+*\s-]+", expr):
+        return False
+    try:
+        return evaluate(ast.parse(expr, mode="eval").body) == STD_INT_LIMITS[token]
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+
+
+def _requires_macro_ok(lines: Optional[List[str]]) -> bool:
+    if lines is None:
+        return False
+    for line in lines:
+        if re.match(r"#define\s+__capture_args\b", line):
+            if not re.fullmatch(r"#define\s+__capture_args(?:\([^)]*\))?\s+__COUNTER__\s*", line):
+                return False
+        if not re.match(r"#define\s+_requires\b", line):
+            continue
+        match = re.fullmatch(r"#define\s+_requires\(\s*([A-Za-z_]\w*)\s*\)\s*(.*)", line)
+        if not match:
+            return False
+        param, body = match.groups()
+        if not re.fullmatch(
+            r'__attribute__\s*\(\s*\(\s*annotate\s*\(\s*"pal-requires"\s*'
+            rf'(?:,\s*__capture_args\s*\(\s*{param}\s*\)\s*)?\)\s*\)\s*\)', body.strip()
+        ):
+            return False
+    return True
+
+
 def verify_file(
     src_path: Path,
     extra_flags: List[str],
@@ -2753,11 +3059,12 @@ def verify_file(
     target_flags: Optional[List[str]] = None,
     isysroot: Optional[str] = None,
     verify_headers: Optional[List[Path]] = None,
+    build_san_flags: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     real_path = src_path.resolve()
     src_bytes = real_path.read_bytes()
     file_bytes_cache: Dict[str, bytes] = {str(real_path): src_bytes}
-    src_sha = sha256_file(real_path)
+    src_sha = hashlib.sha256(src_bytes).hexdigest()
     t_flags = list(target_flags or [])
     default_triple = get_target_triple([])
     target_triple = get_target_triple(t_flags) if t_flags else default_triple
@@ -2770,6 +3077,7 @@ def verify_file(
     else:
         rec_pp_flags = list(pp_flags)
         rec_abi_flags = list(abi_flags)
+    char_is_signed = _detect_char_is_signed(t_flags, rec_abi_flags, isysroot)
     tool_fp = get_tool_fingerprint()
     verify_header_dirs = [p.resolve() for p in (verify_headers or [])]
     system_dirs: List[Path] = _extract_isystem_dirs(extra_flags)
@@ -2788,15 +3096,17 @@ def verify_file(
             return False
         return _is_header_in_scope(Path(file_str), verify_header_dirs, system_dirs)
 
+    build_san_flags = effective_sanitizer_pp_flags(build_san_flags or [])
+    build_flags = [*extra_flags, *build_san_flags]
     # Preprocess & AST-dump WITHOUT C2PULSE (exact compiled TU) first
     pp_build_bytes = preprocess_tu_bytes(
-        real_path, extra_flags, with_c2pulse=False, target_flags=t_flags, isysroot=isysroot
+        real_path, build_flags, with_c2pulse=False, target_flags=t_flags, isysroot=isysroot
     )
     tu_sha = compute_tu_sha256(target_triple, rec_abi_flags, pp_build_bytes)
     pp_build = strip_linemarkers_for_analysis(pp_build_bytes.decode("utf-8", errors="replace"))
     pp_build_structs = extract_pp_struct_defs(pp_build)
     build_ast = run_clang_ast(
-        real_path, extra_flags, with_c2pulse=False, target_flags=t_flags, isysroot=isysroot
+        real_path, build_flags, with_c2pulse=False, target_flags=t_flags, isysroot=isysroot
     )
     build_ast_files = _annotate_ast_files(build_ast, real_path)
     build_fn_asts, build_enum_asts = _collect_ast_func_decls_and_enums(
@@ -2826,6 +3136,7 @@ def verify_file(
             "target_triple": target_triple,
             "isysroot": effective_sdk,
             "pp_flags": rec_pp_flags,
+            "san_flags": build_san_flags,
             "abi_flags": rec_abi_flags,
             "functions": {},
         }
@@ -2838,11 +3149,20 @@ def verify_file(
     )
     pp_verify_structs = extract_pp_struct_defs(pp_verify)
 
-    # PAL does not accept -std=...; when a language standard flag is active, also preprocess
-    # and dump the Clang AST with the default standard (matching what PAL parses) so any
+    # PAL uses its default standard and searches quote directories as -I.
+    # Compare the exact PAL-equivalent flags against Clang so any
     # __STRICT_ANSI__ / __STDC_VERSION__ divergence in function bodies, signatures, typedefs,
     # enum constants, or struct layouts fails closed.
     has_explicit_std = extract_effective_std(rec_pp_flags) is not None
+    pal_default_flags, has_iquote = rewrite_iquote_for_pal(extra_flags)
+    configurations = [(build_flags, False), (extra_flags, True)]
+    try:
+        raw_paths = _raw_input_paths(real_path, configurations, t_flags, isysroot)
+    except (OSError, RuntimeError):
+        raw_paths = set()
+    divergence = "iquote" if has_iquote else "std" if has_explicit_std else "palow"
+    default_defs = {}
+    pal_default_flags = [*pal_default_flags, "-DPALOW"]
     pal_default_failed = False
     pp_pal_default_text: Optional[str] = None
     pp_pal_default_structs: Dict[str, str] = {}
@@ -2862,43 +3182,56 @@ def verify_file(
     }
     can_norm_bool_std = False
     pal_default_record_layouts: Dict[str, Dict[str, Any]] = {}
-    if has_explicit_std:
-        pal_default_flags = strip_std_flags(extra_flags)
-        try:
-            pp_pal_def_bytes = preprocess_tu_bytes(
-                real_path, pal_default_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
-            )
-            pp_pal_default_text = strip_pal_from_preprocessed(
-                strip_linemarkers_for_analysis(pp_pal_def_bytes.decode("utf-8", errors="replace"))
-            )
-            pp_pal_default_structs = extract_pp_struct_defs(pp_pal_default_text)
-            pal_default_ast = run_clang_ast(
-                real_path, pal_default_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
-            )
-            pal_default_ast_files = _annotate_ast_files(pal_default_ast, real_path)
-            pal_default_fn_asts, pal_default_enum_asts = _collect_ast_func_decls_and_enums(
-                pal_default_ast, real_path, in_scope_fn=_is_in_scope_file, ast_files=pal_default_ast_files
-            )
-            can_norm_bool_std = (
-                not _has_user_bool_type_decl(ast) and not _has_user_bool_type_decl(pal_default_ast)
-            )
-            if can_norm_bool_std:
-                pal_default_fn_asts = {
-                    k: _canonicalize_ast_node(v, normalize_builtin_bool=True)
-                    for k, v in pal_default_fn_asts.items()
-                }
-            pal_default_record_layouts = dump_record_layouts(
-                real_path, pal_default_flags, target_flags=t_flags, isysroot=isysroot, with_c2pulse=True
-            )
-        except RuntimeError:
-            pal_default_failed = True
-
+    pp_pal_def_bytes = b""
+    pal_default_flags = strip_std_flags(pal_default_flags)
+    try:
+        pp_pal_def_bytes = preprocess_tu_bytes(
+            real_path, pal_default_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
+        )
+        pp_pal_default_text = strip_pal_from_preprocessed(
+            strip_linemarkers_for_analysis(pp_pal_def_bytes.decode("utf-8", errors="replace"))
+        )
+        pp_pal_default_structs = extract_pp_struct_defs(pp_pal_default_text)
+        pal_default_ast = run_clang_ast(
+            real_path, pal_default_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
+        )
+        pal_default_ast_files = _annotate_ast_files(pal_default_ast, real_path)
+        default_defs = {d["name"]: d for d in pal_default_ast.get("inner", [])
+                        if d.get("kind") == "FunctionDecl" and d.get("name")
+                        and any(c.get("kind") == "CompoundStmt" for c in d.get("inner", []))}
+        pal_default_fn_asts, pal_default_enum_asts = _collect_ast_func_decls_and_enums(
+            pal_default_ast, real_path, in_scope_fn=_is_in_scope_file, ast_files=pal_default_ast_files
+        )
+        can_norm_bool_std = (
+            not _has_user_bool_type_decl(ast) and not _has_user_bool_type_decl(pal_default_ast)
+        )
+        if can_norm_bool_std:
+            pal_default_fn_asts = {
+                k: _canonicalize_ast_node(v, normalize_builtin_bool=True)
+                for k, v in pal_default_fn_asts.items()
+            }
+        pal_default_record_layouts = dump_record_layouts(
+            real_path, pal_default_flags, target_flags=t_flags, isysroot=isysroot, with_c2pulse=True
+        )
+    except RuntimeError:
+        pal_default_failed = True
     record_layouts = dump_record_layouts(
-        real_path, extra_flags, target_flags=t_flags, isysroot=isysroot, with_c2pulse=False
+        real_path, build_flags, target_flags=t_flags, isysroot=isysroot, with_c2pulse=False
     )
     verify_record_layouts = dump_record_layouts(
         real_path, extra_flags, target_flags=t_flags, isysroot=isysroot, with_c2pulse=True
     )
+    # Snapshot raw inputs before reading annotation text from headers or inspecting macros.
+    try:
+        if raw_paths and not pal_default_failed:
+            configurations.append((pal_default_flags, True))
+            raw_paths.update(_raw_input_paths(real_path, configurations[-1:], t_flags, isysroot))
+        raw_inputs_sha = _compute_raw_inputs_sha256(raw_paths) if raw_paths else ""
+        if real_path.read_bytes() != src_bytes:
+            raw_inputs_sha = ""
+    except (RuntimeError, OSError):
+        raw_inputs_sha = ""
+
     ann_map = _index_annotate_attrs(ast, real_path, file_bytes_cache)
     typedef_index, record_index = _index_ast_types(ast)
 
@@ -2931,6 +3264,30 @@ def verify_file(
             if any(c.get("kind") == "AnnotateAttr" for c in inner):
                 fwd_annotated_names.add(fn_name)
 
+    build_decls = _file_decls(build_ast, build_enum_asts, strip_field_annotations=True)
+    verify_build_decls = _file_decls(ast, verify_enum_asts, strip_field_annotations=True)
+    default_decls = {}
+    default_tokens = {}
+    verify_tokens = {}
+    macro_views = [preprocess_dD_lines(real_path, ["-DC2PULSE", *extra_flags], t_flags, isysroot)]
+    macro_ok = _requires_macro_ok(macro_views[0])
+    if not pal_default_failed:
+        verify_decls = _file_decls(ast, verify_enum_asts)
+        default_decls = _file_decls(pal_default_ast, pal_default_enum_asts)
+        macro_views.append(preprocess_dD_lines(real_path, ["-DC2PULSE", *pal_default_flags], t_flags, isysroot))
+        macro_ok = macro_ok and _requires_macro_ok(macro_views[-1])
+
+        def annotated_tokens(data: bytes) -> Dict[str, str]:
+            text = strip_linemarkers_for_analysis(data.decode("utf-8", errors="surrogateescape"))
+            tokens = extract_pp_function_bodies(text, defined_names, include_prefix=True)
+            if can_norm_bool_std:
+                return {k: _normalize_bool_tokens(v) for k, v in tokens.items()}
+            return tokens
+
+        verify_tokens = annotated_tokens(pp_verify_bytes)
+        default_tokens = annotated_tokens(pp_pal_def_bytes)
+        pal_cache_tu_key += ":" + hashlib.sha256(pp_pal_def_bytes).hexdigest()
+
     pp_build_bodies = extract_pp_function_bodies(pp_build, defined_names)
     pp_verify_bodies = extract_pp_function_bodies(pp_verify, defined_names)
     pp_pal_default_bodies = (
@@ -2941,6 +3298,8 @@ def verify_file(
 
     # First pass: analyze every FunctionDecl defined in this file (and in-scope reachable headers)
     candidates: Dict[str, Dict[str, Any]] = {}
+    if can_norm_bool_std:
+        pp_pal_default_bodies = {k: _normalize_bool_tokens(v) for k, v in pp_pal_default_bodies.items()}
     results: Dict[str, Dict[str, Any]] = {}
     needs_pulse_equiv: Set[str] = set()
     cli_defines = extract_cli_defines(extra_flags)
@@ -2952,7 +3311,7 @@ def verify_file(
         if not build_dd_loaded:
             build_dd_loaded = True
             build_dd_lines = preprocess_dD_lines(
-                real_path, extra_flags, target_flags=t_flags, isysroot=isysroot
+                real_path, build_flags, target_flags=t_flags, isysroot=isysroot
             )
         return build_dd_lines
 
@@ -3065,6 +3424,12 @@ def verify_file(
                 suffix = f" ({diag_summary})" if diag_summary else ""
                 print(f"  [UNVERIFIED] {fn_name}: {reason}{suffix}", file=sys.stderr)
 
+        if not macro_ok:
+            mark_unverified("tampered_pal_requires_macro")
+            continue
+        if not raw_inputs_sha:
+            mark_unverified("raw_inputs_unavailable")
+            continue
         if current_file not in file_bytes_cache:
             try:
                 file_bytes_cache[current_file] = Path(current_file).read_bytes()
@@ -3161,33 +3526,51 @@ def verify_file(
                 continue
             needs_pulse_equiv.add(fn_name)
 
-        if has_non_pal_preprocessor_conditional(raw_sig_text):
+        conditional_sig = raw_sig_text
+        if use_pulse_equiv and re.match(r"^(?:_pure|_requires\([^()\r\n]*\))[ \t]*\r?\n#[ \t]*endif[ \t]*\r?\n", raw_sig_text):
+            # Clang starts the span at the first annotation, omitting its opening guard.
+            # Only skip a complete annotation-only prefix with the actual guard present.
+            begin = decl["range"]["begin"]
+            start = begin.get("expansionLoc", begin).get("offset")
+            if start is not None and re.search(rb"(?m)^#[ \t]*ifdef[ \t]+C2PULSE[ \t]*\r?\n[ \t]*\Z", cur_bytes[:start]):
+                conditional_sig = raw_sig_text.split("\n", 2)[2]
+        if has_non_pal_preprocessor_conditional(conditional_sig):
             diag_obj, diag_msg = _format_c2pulse_diagnostic(current_file, fn_start_line, [])
             mark_unverified("signature_preprocessor_conditional", diagnostic=diag_obj, diag_summary=diag_msg)
             continue
 
-        if has_explicit_std:
-            if pal_default_failed:
-                mark_unverified("std_default_preprocess_failed")
-                continue
-            verify_fn_ast_for_std = (
-                _canonicalize_ast_node(verify_fn_asts[fn_name], normalize_builtin_bool=True)
-                if can_norm_bool_std and fn_name in verify_fn_asts
-                else verify_fn_asts.get(fn_name)
-            )
-            if (
-                fn_name not in pp_pal_default_bodies
-                or pp_verify_bodies.get(fn_name) != pp_pal_default_bodies[fn_name]
-                or fn_name not in pal_default_fn_asts
-                or verify_fn_ast_for_std != pal_default_fn_asts[fn_name]
-            ):
-                mark_unverified("std_preprocessor_divergence")
-                continue
-            # Compare transitive closure of enclosing EnumDecls referenced by this function
-            if not _enum_closure_matches(verify_fn_asts[fn_name], verify_enum_asts, pal_default_enum_asts):
-                mark_unverified("std_preprocessor_divergence")
-                continue
-
+        req_exprs = extract_balanced_macro_calls(sig_text, "_requires")
+        if pal_default_failed:
+            mark_unverified(f"{divergence}_preprocessor_divergence")
+            continue
+        default_fn = default_defs.get(fn_name, {})
+        default_file = pal_default_ast_files.get(id(default_fn), {}).get("decl_file") or str(real_path)
+        default_sig = extract_signature_text_from_ast(cur_bytes, default_fn) if default_file == current_file else None
+        if default_sig is None or extract_balanced_macro_calls(strip_c_comments(default_sig), "_requires") != req_exprs:
+            mark_unverified(f"{divergence}_preprocessor_divergence")
+            continue
+        verify_fn_ast_for_std = (
+            _canonicalize_ast_node(verify_fn_asts[fn_name], normalize_builtin_bool=True)
+            if can_norm_bool_std and fn_name in verify_fn_asts
+            else verify_fn_asts.get(fn_name)
+        )
+        if (
+            fn_name not in verify_tokens
+            or verify_tokens[fn_name] != default_tokens.get(fn_name)
+            or not _referenced_decls_match(decl, verify_decls, default_decls, verify_record_layouts,
+                                           pal_default_record_layouts, can_norm_bool_std)
+            or fn_name not in pp_pal_default_bodies
+            or (_normalize_bool_tokens(pp_verify_bodies.get(fn_name, "")) if can_norm_bool_std
+                else pp_verify_bodies.get(fn_name)) != pp_pal_default_bodies[fn_name]
+            or fn_name not in pal_default_fn_asts
+            or verify_fn_ast_for_std != pal_default_fn_asts[fn_name]
+        ):
+            mark_unverified(f"{divergence}_preprocessor_divergence")
+            continue
+        # Compare transitive closure of enclosing EnumDecls referenced by this function
+        if not _enum_closure_matches(verify_fn_asts[fn_name], verify_enum_asts, pal_default_enum_asts):
+            mark_unverified(f"{divergence}_preprocessor_divergence")
+            continue
         if (
             re.search(r"\b__builtin_(?:LINE|FILE|COLUMN)\b", body_text)
             or (fn_name in pp_build_bodies and re.search(r"\b__builtin_(?:LINE|FILE|COLUMN)\b", pp_build_bodies[fn_name]))
@@ -3209,7 +3592,16 @@ def verify_file(
             continue
 
         # Allowlist-audit ALL PAL annotations (function, params, body, referenced typedefs & structs/fields).
-        req_exprs = extract_balanced_macro_calls(sig_text, "_requires")
+        limits = STD_INT_LIMITS.keys() & set(re.findall(r"\b\w+\b", " ".join(req_exprs)))
+        if limits:
+            source = cur_bytes.decode("utf-8", errors="surrogateescape")
+            active = [get_macros_at_location(lines, current_file, fn_start_line, source, fallback_final=True)
+                      for lines in [*macro_views, _get_build_dd_lines()]]
+            invalid = next((tok for tok in sorted(limits)
+                            if any(not _limit_matches(view, tok) for view in active)), None)
+            if invalid:
+                mark_unverified(f"redefined_std_int_limit:{invalid}")
+                continue
         ann_ok, ann_err, param_anns, has_ast_pal = audit_function_pal_annotations(
             decl, req_exprs, ann_map, typedef_index, record_index
         )
@@ -3217,10 +3609,15 @@ def verify_file(
             mark_unverified(ann_err or "unsupported_pal_annotation")
             continue
 
+        # Keep annotation-specific diagnostics for unsupported fields and typedefs.
+        if not _referenced_decls_match(decl, build_decls, verify_build_decls, record_layouts, verify_record_layouts, can_norm_bool_c2p):
+            mark_unverified("c2pulse_decl_divergence")
+            continue
+
         # Check if function has any PAL annotations
         has_pal_ann = has_ast_pal or bool(
             re.search(
-                r"\b(_requires|_ensures|_array|_arrayptr|_invariant|_pure|_total|_nullable|_mutable)\b",
+                r"\b(_requires|_ensures|_array|_arrayptr|_invariant|_pure|_total|_nullable|_mutable|_out)\b",
                 fn_text,
             )
         )
@@ -3231,12 +3628,19 @@ def verify_file(
         # Reject non-scalar/non-pointer return types (e.g., large struct-by-value returns
         # that add an LLVM sret parameter and shift arg_size() vs param_count).
         fn_type_qt = decl.get("type", {}).get("qualType", "")
-        ret_qt = fn_type_qt.split("(", 1)[0].strip() if "(" in fn_type_qt else ""
-        ret_base = strip_qualifiers(ret_qt)
-        if ret_base and ret_base != "void" and ret_base not in SCALAR_TYPES:
-            if not ("*" in ret_qt and "(" not in ret_qt):
-                mark_unverified(f"unsupported_return_type:{ret_qt}")
-                continue
+        ret_qt = ""
+        depth = 0
+        for pos in range(len(fn_type_qt) - 1, -1, -1):
+            if fn_type_qt[pos] == ")":
+                depth += 1
+            elif fn_type_qt[pos] == "(":
+                depth -= 1
+                if depth == 0:
+                    ret_qt = fn_type_qt[:pos].strip()
+                    break
+        if re.match(r"^[^(]*\(\s*\*", fn_type_qt) or not _is_supported_return_type(ret_qt, typedef_index):
+            mark_unverified(f"unsupported_return_type:{ret_qt}")
+            continue
 
         # Extract parameters using AST ParmVarDecl annotations (never signature-wide regex!)
         params: List[Dict[str, Any]] = []
@@ -3250,6 +3654,11 @@ def verify_file(
             qt = t_obj.get("qualType", "")
             dt = t_obj.get("desugaredQualType", qt)
             ptr_info = parse_pointer_type(qt, dt, record_layouts)
+            if ptr_info is None and qt.endswith("*"):
+                resolved, array, ambiguous = _resolve_typedef_chain(qt[:-1], typedef_index)
+                if resolved.startswith("struct ") and not array and not ambiguous:
+                    prefix = "const " if re.search(r"\bconst\b", qt) else ""
+                    ptr_info = parse_pointer_type(prefix + resolved + " *", "", record_layouts)
 
             p_ann_set = param_anns.get(idx, set())
             p_is_array = bool(
@@ -3259,6 +3668,7 @@ def verify_file(
                 or ("[" in dt)
             )
             p_is_nullable = "pal-nullable" in p_ann_set
+            p_is_out = "pal-out" in p_ann_set
             p_is_mutable = "pal-mutable" in p_ann_set
 
             p_entry: Dict[str, Any] = {
@@ -3269,6 +3679,7 @@ def verify_file(
                 "is_pointer": ptr_info is not None,
                 "is_array": p_is_array,
                 "is_nullable": p_is_nullable,
+                "is_out": p_is_out,
             }
             if ptr_info is not None:
                 is_const, elem_size, elem_align, struct_name = ptr_info
@@ -3278,12 +3689,15 @@ def verify_file(
                     ):
                         param_err = f"c2pulse_struct_layout_divergence:{struct_name}"
                         break
-                    if has_explicit_std and not _struct_layout_closure_matches(
+                    if not _struct_layout_closure_matches(
                         struct_name, verify_record_layouts, pal_default_record_layouts, pp_verify_structs, pp_pal_default_structs
                     ):
-                        param_err = f"std_struct_layout_divergence:{struct_name}"
+                        param_err = f"{divergence}_struct_layout_divergence:{struct_name}"
                         break
-                p_entry["is_write"] = (not is_const) or p_is_mutable
+                if p_is_out and is_const and not p_is_mutable:
+                    param_err = f"out_annotation_on_const_ptr:{pname}"
+                    break
+                p_entry["is_write"] = (not is_const) or p_is_mutable or p_is_out
                 p_entry["elem_size"] = elem_size
                 p_entry["align"] = elem_align
                 p_entry["struct_name"] = struct_name
@@ -3294,7 +3708,7 @@ def verify_file(
                 if p_ann_set:
                     param_err = f"pointer_annotation_on_scalar:{pname}:{','.join(sorted(p_ann_set))}"
                     break
-                bounds = int_type_bounds(qt, dt)
+                bounds = int_type_bounds(qt, dt, char_is_signed)
                 if bounds is None:
                     param_err = f"unsupported_param_type:{pname}:{qt}"
                     break
@@ -3314,8 +3728,8 @@ def verify_file(
             continue
 
         # Support MULTIPLE length constraints per array parameter (never overwrite!)
-        # Each entry is (kind, val, scale_multiplier)
-        array_len_map: Dict[str, List[Tuple[str, int, int]]] = {}
+        # Each entry is (kind, len_param, len_const, scale_multiplier)
+        array_len_map: Dict[str, List[Tuple[str, int, int, int]]] = {}
         member_regions: List[Dict[str, Any]] = []
         scalar_preconds: List[Dict[str, Any]] = []
         req_err: Optional[str] = None
@@ -3369,7 +3783,7 @@ def verify_file(
                         if not lf_info:
                             req_err = f"unknown_len_field:{conj}"
                             break
-                        lbounds = int_type_bounds(lf_info["type"], lf_info["type"])
+                        lbounds = int_type_bounds(lf_info["type"], lf_info["type"], char_is_signed)
                         if not lbounds:
                             req_err = f"unsupported_len_field_type:{conj}:{lf_info['type']}"
                             break
@@ -3389,6 +3803,35 @@ def verify_file(
                             req_err = f"unsupported_member_len_rhs:{conj}"
                             break
                     member_regions.append(mc)
+                    continue
+
+                offset_cmp = _offset_comparison(conj, param_by_name)
+                if offset_cmp:
+                    lhs, op, rhs, offset = offset_cmp
+                    rp = param_by_name.get(rhs)
+                    if not rp or rp["is_pointer"]:
+                        req_err = f"untranslatable_requires:{conj}"
+                        break
+                    if lhs.endswith("._length"):
+                        name = lhs.split(".")[0]
+                        bound = offset + int(op == ">")
+                        if (not param_by_name.get(name, {}).get("is_pointer") or rp["is_signed"]
+                                or op not in (">=", ">", "==") or not 0 <= offset <= bound <= CERT_INT64_MAX):
+                            req_err = f"unsupported_length_offset:{conj}"
+                            break
+                        array_len_map.setdefault(name, []).append(
+                            ("param_plus_const" if bound else "param", rp["index"], bound, 1)
+                        )
+                    else:
+                        lp = param_by_name.get(lhs)
+                        if not lp or lp["is_pointer"] or lp["is_signed"] != rp["is_signed"]:
+                            req_err = f"unsupported_scalar_offset:{conj}"
+                            break
+                        scalar_preconds.append({
+                            "lhs_param": lp["index"], "op": to_icmp_op(op, lp["is_signed"]),
+                            "rhs_kind": "param_offset", "rhs_const": 0, "rhs_param": rp["index"],
+                            "rhs_offset": offset, "signed": lp["is_signed"], "text": conj,
+                        })
                     continue
 
                 # Pattern 1a: linear scaled length: p._length >= K * N  or  p._length >= N * K
@@ -3414,7 +3857,7 @@ def verify_file(
                         req_err = f"unsupported_linear_length:{conj}"
                         break
                     array_len_map.setdefault(arr_name, []).append(
-                        ("param", param_by_name[v_name]["index"], k_val)
+                        ("param", param_by_name[v_name]["index"], 0, k_val)
                     )
                     continue
 
@@ -3435,12 +3878,12 @@ def verify_file(
                         break
                     if rhs_tok in param_by_name and not param_by_name[rhs_tok]["is_pointer"]:
                         array_len_map.setdefault(arr_name, []).append(
-                            ("param", param_by_name[rhs_tok]["index"], 1)
+                            ("param", param_by_name[rhs_tok]["index"], 0, 1)
                         )
                     else:
                         cval = parse_int_const(rhs_tok)
                         if cval is not None and 0 <= cval <= CERT_INT64_MAX:
-                            array_len_map.setdefault(arr_name, []).append(("const", cval, 1))
+                            array_len_map.setdefault(arr_name, []).append(("const", 0, cval, 1))
                         else:
                             req_err = f"unsupported_length_expr:{conj}"
                             break
@@ -3472,6 +3915,12 @@ def verify_file(
                             continue
                         rhs_c = parse_int_const(rhs_tok)
                         if rhs_c is not None:
+                            # The unsigned type bound needs no out-of-range certificate constant.
+                            if rhs_tok == "SIZE_MAX" and op == "<=" and not lp["is_signed"] and rhs_c == lp["max_val"]:
+                                continue
+                            if lp["is_signed"] and _is_unsigned_c_literal(rhs_tok, rhs_c):
+                                req_err = f"untranslatable_requires:{conj}"
+                                break
                             if not (lp["min_val"] <= rhs_c <= lp["max_val"]):
                                 req_err = f"const_out_of_type_range:{conj}"
                                 break
@@ -3493,6 +3942,11 @@ def verify_file(
                         lhs_c = parse_int_const(lhs_tok)
                         if lhs_c is not None:
                             rp = param_by_name[rhs_tok]
+                            if lhs_tok == "SIZE_MAX" and op == ">=" and not rp["is_signed"] and lhs_c == rp["max_val"]:
+                                continue
+                            if rp["is_signed"] and _is_unsigned_c_literal(lhs_tok, lhs_c):
+                                req_err = f"untranslatable_requires:{conj}"
+                                break
                             if not (rp["min_val"] <= lhs_c <= rp["max_val"]):
                                 req_err = f"const_out_of_type_range:{conj}"
                                 break
@@ -3542,14 +3996,14 @@ def verify_file(
                 if pname not in array_len_map:
                     reg_err = f"unbounded_array_param:{pname}"
                     break
-                for lkind, lval, lscale in array_len_map[pname]:
+                for lkind, lparam, lconst, lscale in array_len_map[pname]:
                     regions.append(
                         {
                             "ptr_param": p["index"],
                             "param_name": pname,
                             "len_kind": lkind,
-                            "len_param": lval if lkind == "param" else 0,
-                            "len_const": lval if lkind == "const" else 0,
+                            "len_param": lparam,
+                            "len_const": lconst,
                             "elem_size": p["elem_size"] * lscale,
                             "align": p["align"],
                             "is_write": p["is_write"],
@@ -3645,6 +4099,7 @@ def verify_file(
             cache_root,
             pal_cache_tu_key,
             tool_fp,
+            raw_inputs_sha,
             use_cache=use_cache,
             target_triple=target_triple,
             default_triple=default_triple,
@@ -3736,14 +4191,20 @@ def verify_file(
     if any(isinstance(v, dict) and v.get("status") == "verified" for v in results.values()):
         try:
             post_build_bytes = preprocess_tu_bytes(
-                real_path, extra_flags, with_c2pulse=False, target_flags=t_flags, isysroot=isysroot
+                real_path, build_flags, with_c2pulse=False, target_flags=t_flags, isysroot=isysroot
             )
             post_tu_sha = compute_tu_sha256(target_triple, rec_abi_flags, post_build_bytes)
             post_verify_bytes = preprocess_tu_bytes(
                 real_path, extra_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
             )
             post_verify_sha = hashlib.sha256(post_verify_bytes).hexdigest()
-        except RuntimeError:
+            post_default = preprocess_tu_bytes(
+                real_path, pal_default_flags, with_c2pulse=True, target_flags=t_flags, isysroot=isysroot
+            )
+            post_raw = _compute_raw_inputs_sha256(_raw_input_paths(real_path, configurations, t_flags, isysroot))
+            if post_raw != raw_inputs_sha or post_default != pp_pal_def_bytes:
+                post_verify_sha = ""
+        except (RuntimeError, OSError):
             post_tu_sha = ""
             post_verify_sha = ""
         if post_tu_sha != tu_sha or post_verify_sha != pp_verify_sha:
@@ -3766,6 +4227,7 @@ def verify_file(
         "target_triple": target_triple,
         "isysroot": effective_sdk,
         "pp_flags": rec_pp_flags,
+        "san_flags": build_san_flags,
         "abi_flags": rec_abi_flags,
         "tool_fingerprint": tool_fp,
         "functions": results,
@@ -3838,6 +4300,7 @@ def main() -> int:
             ap.error(f"--verify-headers path is not an existing directory: {raw_dir}")
         verify_header_dirs.append(hp)
 
+    user_san_flags = effective_sanitizer_pp_flags(all_clang_flags)
     extra_flags: List[str] = [*pp_flags, *abi_flags]
 
     key_bytes: Optional[bytes] = None
@@ -3873,6 +4336,7 @@ def main() -> int:
             target_flags=target_flags,
             isysroot=isysroot,
             verify_headers=verify_header_dirs,
+            build_san_flags=user_san_flags,
         )
 
     out_path = Path(args.out)

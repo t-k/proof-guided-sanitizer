@@ -33,6 +33,59 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="pgs_real_proof_") as td:
         td_path = Path(td)
+        project = td_path / "project"
+        project.mkdir()
+        shutil.copyfile(Path(os.environ.get("PAL_ROOT", Path.home() / ".local/share/toolchains/pal")) / "examples/pal.h", project / "pal.h")
+        (project / "local.h").write_text('#include "pal.h"\n')
+        contracts = td_path / "contracts.c"
+        contracts.write_text("""
+#include <stddef.h>
+#include <stdint.h>
+#include "pal.h"
+#include "local.h"
+typedef enum { RESULT_OK = 0 } result_t;
+typedef uint32_t word_t;
+result_t put_result(uint32_t * _out p) { *p = 1; return RESULT_OK; }
+word_t identity(word_t n) _ensures(return == n) { return n; }
+size_t bound(size_t off, size_t cap) _requires(off <= cap - 8) { return off; }
+size_t diff(size_t off, size_t cap) _requires(cap - off >= 8) { return off; }
+size_t unsafe_diff(size_t i, size_t lo) _requires(i - lo < 8) { return i; }
+void sub_const_lt_reject(unsigned i, unsigned n) _requires(i - 8 < n) {}
+void add_const_ge_reject(unsigned i, unsigned n) _requires(i + 8 >= n) {}
+void signed_hex_unsigned_const_reject(int i, int n) _requires(i - n < 0x80000000) {}
+void put_at(_array uint8_t *dst, size_t at, size_t cap)
+    _requires(dst._length - at >= 2 && at <= cap - 8)
+{ dst[at] = 1; }
+""")
+        for mode in ("-I", "-iquote"):
+            cert = td_path / "contract.json"
+            flags = [mode, str(project)]
+            proof = run([PGS_VERIFY, "-v", "-o", str(cert), str(contracts), "--", *flags])
+            assert proof.returncode == 0, proof.stderr
+            functions = json.loads(cert.read_text())["files"][str(contracts.resolve())]["functions"]
+            for name in ('sub_const_lt_reject', 'add_const_ge_reject', 'signed_hex_unsigned_const_reject'):
+                assert functions[name]["reason"].startswith("untranslatable_requires:"), functions[name]
+            assert functions["unsafe_diff"]["reason"].startswith("untranslatable_requires:"), functions
+            for name in ("put_result", "identity", "put_at", "bound", "diff"):
+                assert functions[name]["status"] == "verified", (mode, name, functions[name], proof.stderr)
+            obj = run([PGS_CC, "--pgs-strict", f"--pgs-cert={cert}", *flags, "-c", str(contracts),
+                       "-o", str(td_path / "contract.o")])
+            assert obj.returncode == 0, obj.stderr
+        (project / "value.h").write_text("#define ANSWER 2\n")
+        (td_path / "value.h").write_text("#define ANSWER 1\n")
+        shadow = td_path / "shadow.c"
+        shadow.write_text("""
+#include "pal.h"
+#include <value.h>
+int choice(void) _ensures(return == 1) { return ANSWER; }
+""")
+        result = run([PGS_VERIFY, "-o", str(cert), str(shadow), "--", "-std=c11",
+                      "-I", str(td_path), "-iquote" + str(project)])
+        assert result.returncode == 0, result.stderr
+        choice = json.loads(cert.read_text())["files"][str(shadow.resolve())]["functions"]["choice"]
+        assert choice["status"] == "unverified" and choice["reason"] == "iquote_preprocessor_divergence", choice
+        print("[PASS] project pal.h, -iquote, enum, typedef, _out and offset contracts")
+
         kernel_c = td_path / "rep_kernel.c"
         kernel_c.write_text(
             '#include <stddef.h>\n'

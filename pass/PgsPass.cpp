@@ -7,6 +7,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
@@ -70,7 +71,7 @@ namespace {
 struct RegionCheck {
     unsigned PtrParam = 0;
     std::string ParamName;
-    std::string LenKind; // "param" | "const"
+    std::string LenKind; // "param" | "const" | "param_plus_const"
     unsigned LenParam = 0;
     uint64_t LenConst = 0;
     uint64_t ElemSize = 1;
@@ -88,7 +89,9 @@ struct DisjointPair {
 struct ScalarPrecond {
     unsigned LhsParam = 0;
     std::string Op; // "eq","ne","ult","ule","ugt","uge","slt","sle","sgt","sge"
-    std::string RhsKind; // "const" | "param"
+    std::string RhsKind; // "const" | "param" | "param_offset"
+    int64_t RhsOffset = 0;
+    bool IsSigned = false;
     int64_t RhsConst = 0;
     unsigned RhsParam = 0;
     std::string Text;
@@ -303,18 +306,19 @@ bool parseFuncCert(StringRef Name, const json::Object &Obj, FuncCert &Out) {
         } else {
             RC.AllowNull = false;
         }
-        if (RC.LenKind == "param") {
+        if (RC.LenKind == "param" || RC.LenKind == "param_plus_const") {
             auto LP = RO->getInteger("len_param");
             if (!LP || *LP < 0 || *LP > UINT32_MAX)
                 return false;
             RC.LenParam = static_cast<unsigned>(*LP);
-        } else if (RC.LenKind == "const") {
+        } else if (RC.LenKind != "const") {
+            return false;
+        }
+        if (RC.LenKind == "const" || RC.LenKind == "param_plus_const") {
             auto LC = RO->getInteger("len_const");
             if (!LC || *LC < 0)
                 return false;
             RC.LenConst = static_cast<uint64_t>(*LC);
-        } else {
-            return false;
         }
         Out.Regions.push_back(std::move(RC));
     }
@@ -402,7 +406,7 @@ bool parseFuncCert(StringRef Name, const json::Object &Obj, FuncCert &Out) {
         auto Op = SO->getString("op");
         auto RKind = SO->getString("rhs_kind");
         auto Text = SO->getString("text");
-        if (!Lhs || *Lhs < 0 || !Op || !RKind || !Text)
+        if (!Lhs || *Lhs < 0 || *Lhs > UINT32_MAX || !Op || !RKind || !Text)
             return false;
         SP.LhsParam = static_cast<unsigned>(*Lhs);
         SP.Op = Op->str();
@@ -413,11 +417,19 @@ bool parseFuncCert(StringRef Name, const json::Object &Obj, FuncCert &Out) {
             if (!RC)
                 return false;
             SP.RhsConst = *RC;
-        } else if (SP.RhsKind == "param") {
+        } else if (SP.RhsKind == "param" || SP.RhsKind == "param_offset") {
             auto RP = SO->getInteger("rhs_param");
-            if (!RP || *RP < 0)
+            if (!RP || *RP < 0 || *RP > UINT32_MAX)
                 return false;
             SP.RhsParam = static_cast<unsigned>(*RP);
+            if (SP.RhsKind == "param_offset") {
+                auto Offset = SO->getInteger("rhs_offset");
+                auto Signed = SO->getBoolean("signed");
+                if (!Offset || *Offset == INT64_MIN || !Signed)
+                    return false;
+                SP.RhsOffset = *Offset;
+                SP.IsSigned = *Signed;
+            }
         } else {
             return false;
         }
@@ -737,16 +749,24 @@ CmpInst::Predicate parseCmpOp(StringRef Op) {
 }
 
 Value *buildRegionCount(IRBuilder<> &Builder, Function &F,
-                        const RegionCheck &RC, Type *SizeT) {
-    if (RC.LenKind == "const") {
+                        const RegionCheck &RC, IntegerType *SizeT,
+                        FunctionCallee ReportPrecondFn, Value *FuncNameStr) {
+    if (RC.LenKind == "const")
         return ConstantInt::get(SizeT, RC.LenConst);
-    }
-    Value *Arg = F.getArg(RC.LenParam);
-    if (Arg->getType() == SizeT)
+    Value *Arg = Builder.CreateZExtOrTrunc(F.getArg(RC.LenParam), SizeT);
+    if (RC.LenKind != "param_plus_const")
         return Arg;
-    if (Arg->getType()->isIntegerTy())
-        return Builder.CreateZExtOrTrunc(Arg, SizeT);
-    return nullptr;
+    Value *Sum = Builder.CreateBinaryIntrinsic(Intrinsic::uadd_with_overflow, Arg,
+                                               ConstantInt::get(SizeT, RC.LenConst));
+    BasicBlock *Fail = BasicBlock::Create(F.getContext(), "pgs.offset.fail", &F);
+    BasicBlock *Ok = BasicBlock::Create(F.getContext(), "pgs.offset.ok", &F);
+    Builder.CreateCondBr(Builder.CreateExtractValue(Sum, 1), Fail, Ok);
+    Builder.SetInsertPoint(Fail);
+    Value *Expr = Builder.CreateGlobalString(RC.ParamName + "._length offset overflow");
+    Builder.CreateCall(ReportPrecondFn, {FuncNameStr, Expr});
+    Builder.CreateUnreachable();
+    Builder.SetInsertPoint(Ok);
+    return Builder.CreateExtractValue(Sum, 0);
 }
 
 bool constFitsIntType(int64_t Val, unsigned BitWidth, bool IsSigned) {
@@ -797,8 +817,8 @@ bool validateWrapperInputs(const Function &F, const FuncCert &Cert) {
             !RC.AllowNull && !RC.AllowNullWhenEmpty) {
             PtrMinBytes[RC.PtrParam] = std::max(PtrMinBytes[RC.PtrParam], RC.ElemSize);
         }
-        if (RC.LenKind == "param") {
-            if (RC.LenParam >= F.arg_size())
+        if (RC.LenKind == "param" || RC.LenKind == "param_plus_const") {
+            if (RC.LenParam >= F.arg_size() || !isUIntN(PtrBits, RC.LenConst))
                 return false;
             Type *LenTy = F.getArg(RC.LenParam)->getType();
             if (!LenTy->isIntegerTy() || LenTy->getIntegerBitWidth() > PtrBits)
@@ -855,6 +875,10 @@ bool validateWrapperInputs(const Function &F, const FuncCert &Cert) {
         } else {
             if (SP.RhsParam >= F.arg_size() ||
                 !F.getArg(SP.RhsParam)->getType()->isIntegerTy())
+                return false;
+            if (SP.RhsKind == "param_offset" &&
+                (LhsBits > 64 || F.getArg(SP.RhsParam)->getType()->getIntegerBitWidth() > 64 ||
+                 (CmpInst::isRelational(Pred) && CmpInst::isSigned(Pred) != SP.IsSigned)))
                 return false;
         }
     }
@@ -924,8 +948,8 @@ bool emitBoundaryWrapper(Function &WrapperF,
         Cert.DisjointPairs[0].ARegion == 0 && Cert.DisjointPairs[0].BRegion == 1) {
         const RegionCheck &R0 = Cert.Regions[0];
         const RegionCheck &R1 = Cert.Regions[1];
-        Value *C0 = buildRegionCount(Builder, WrapperF, R0, SizeT);
-        Value *C1 = buildRegionCount(Builder, WrapperF, R1, SizeT);
+        Value *C0 = buildRegionCount(Builder, WrapperF, R0, SizeT, ReportPrecondFn, FuncNameStr);
+        Value *C1 = buildRegionCount(Builder, WrapperF, R1, SizeT, ReportPrecondFn, FuncNameStr);
         Value *N0 = Builder.CreateGlobalString(R0.ParamName, ".pgs.p0");
         Value *N1 = Builder.CreateGlobalString(R1.ParamName, ".pgs.p1");
         auto nullPolicyOf = [](const RegionCheck &RC) -> int {
@@ -948,7 +972,7 @@ bool emitBoundaryWrapper(Function &WrapperF,
     RegionCounts.reserve(Cert.Regions.size());
     for (const RegionCheck &RC : Cert.Regions) {
         Value *PtrVal = WrapperF.getArg(RC.PtrParam);
-        Value *CountVal = buildRegionCount(Builder, WrapperF, RC, SizeT);
+        Value *CountVal = buildRegionCount(Builder, WrapperF, RC, SizeT, ReportPrecondFn, FuncNameStr);
         Value *EffectiveCount = CountVal;
         if (RC.AllowNull) {
             Value *IsNull = Builder.CreateICmpEQ(PtrVal, ConstantPointerNull::get(PtrTy));
@@ -1086,7 +1110,15 @@ bool emitBoundaryWrapper(Function &WrapperF,
                                    IsSigned);
         } else {
             Value *RawRhs = WrapperF.getArg(SP.RhsParam);
-            if (RawRhs->getType() == Lhs->getType()) {
+            if (SP.RhsKind == "param_offset") {
+                IntegerType *WideTy = Type::getInt128Ty(Ctx);
+                Lhs = Builder.CreateIntCast(Lhs, WideTy, SP.IsSigned);
+                Value *WideRhs = Builder.CreateIntCast(RawRhs, WideTy, SP.IsSigned);
+                Rhs = Builder.CreateAdd(WideRhs, ConstantInt::getSigned(WideTy, SP.RhsOffset),
+                                        "pgs.rhs.off");
+                // Even unsigned operands can yield a negative mathematical difference.
+                Pred = ICmpInst::getSignedPredicate(Pred);
+            } else if (RawRhs->getType() == Lhs->getType()) {
                 Rhs = RawRhs;
             } else {
                 unsigned MaxBits = std::max(
@@ -1418,7 +1450,7 @@ llvmGetPassPluginInfo() {
     return {
         LLVM_PLUGIN_API_VERSION,
         "ProofGuidedSanitizer",
-        "0.7.1",
+        "0.8.0",
         [](PassBuilder &PB) {
             PB.registerPipelineStartEPCallback(
                 [](ModulePassManager &MPM, OptimizationLevel Level) {

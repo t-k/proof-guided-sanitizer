@@ -1,0 +1,5 @@
+ContractKind: Out, Length, Fused, Scalar, Signed
+BoundaryState: Valid, Invalid, Extreme
+IncludeMode: Project, Quote
+SanitizerMacro: Default, Address
+Rejected: WrapLt, WrapLe, WrapNe, TypedOffset, TypedScalar, sub_const_lt_reject, add_const_ge_reject, signed_hex_unsigned_const_reject

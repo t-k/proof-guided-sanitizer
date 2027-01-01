@@ -23,9 +23,120 @@ def run(cmd, check=False):
     return subprocess.run(cmd, capture_output=True, text=True, check=check)
 
 
+def check_contract_matrix(root):
+    import csv
+
+    inc = root / "include"
+    inc.mkdir()
+    pal = Path(os.environ.get("PAL_ROOT", Path.home() / ".local/share/toolchains/pal"))
+    shutil.copyfile(pal / "examples/pal.h", inc / "pal.h")
+    kernel = root / "bounds.c"
+    kernel.write_text("""
+#include <stddef.h>
+#include <stdint.h>
+#include "pal.h"
+void WrapLt(unsigned i, unsigned lo, unsigned cap, int n) _requires(i - lo < 8) {}
+void WrapLe(unsigned i, unsigned lo, unsigned cap, int n) _requires(i - lo <= 8) {}
+void WrapNe(unsigned i, unsigned lo, unsigned cap, int n) _requires(i - lo != 8) {}
+void TypedOffset(unsigned i, unsigned lo, unsigned cap, int n) _requires(i - 1u < cap) {}
+void TypedScalar(unsigned i, unsigned lo, unsigned cap, int n) _requires(n < 8u) {}
+void sub_const_lt_reject(unsigned i, unsigned n) _requires(i - 8 < n) {}
+void add_const_ge_reject(unsigned i, unsigned n) _requires(i + 8 >= n) {}
+void signed_hex_unsigned_const_reject(int i, int n) _requires(i - n < 0x80000000) {}
+void write_out(uint64_t * _out p, const uint64_t *src) { *p = *src; }
+void length(_array uint8_t *p, size_t n) _requires(p._length - n >= 2) { p[n] = 1; }
+void fused(_array uint8_t *p, size_t n, const uint8_t *src)
+    _requires(p._length >= n + 2) { p[n] = *src; }
+size_t scalar(size_t off, size_t cap) _requires(off <= cap - 8) { return off; }
+int64_t signed_bound(int64_t off, int64_t cap) _requires(cap - off >= 8) { return off; }
+#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
+extern void __asan_poison_memory_region(void const volatile *, size_t);
+void poison(void *p) { __asan_poison_memory_region(p, 8); }
+#else
+void poison(void *p) { (void)p; }
+#endif
+int has_ubsan(void) { return __has_feature(undefined_behavior_sanitizer); }
+""")
+    driver = root / "bounds_main.c"
+    driver.write_text("""
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+void write_out(uint64_t *, const uint64_t *);
+void length(uint8_t *, size_t);
+void fused(uint8_t *, size_t, const uint8_t *);
+size_t scalar(size_t, size_t);
+int64_t signed_bound(int64_t, int64_t);
+void poison(void *);
+int has_ubsan(void);
+int main(int argc, char **argv) {
+    if (argc != 4 || has_ubsan() != atoi(argv[3])) return 2;
+    int state = atoi(argv[2]);
+    uint64_t out = 0, src = 42;
+    uint8_t buf[4], byte = 1;
+    size_t n = state == 0 ? 2 : state == 1 ? 3 : SIZE_MAX;
+    if (!strcmp(argv[1], "Out")) {
+        if (state == 4) poison(&out);
+        write_out(state == 1 ? NULL : state == 2 ? &src : state == 3 ? &out + 1 : &out, &src);
+        return out != 42;
+    }
+    if (!strcmp(argv[1], "Length")) length(buf, n);
+    else if (!strcmp(argv[1], "Fused")) fused(buf, n, &byte);
+    else if (!strcmp(argv[1], "Scalar")) return scalar(state == 1, state == 2 ? 0 : 8) != 0;
+    else return signed_bound(state ? INT64_MIN : INT64_MAX - 8,
+                             state == 2 ? INT64_MIN : state ? INT64_MIN + 7 : INT64_MAX) != INT64_MAX - 8;
+    return buf[2] != 1;
+}
+""")
+    with (REPO / "build/pict/pgs_contracts_v08.tsv").open() as table:
+        rows = list(csv.DictReader(table, delimiter="\t"))
+    rejected = {}
+    apps = {}
+    for row in rows:
+        kind, state, mode, san = (row[k] for k in ("ContractKind", "BoundaryState", "IncludeMode", "SanitizerMacro"))
+        if (mode, san) not in apps:
+            app = root / (mode + san)
+            cert = app.with_suffix(".json")
+            flags = ["-I" if mode == "Project" else "-iquote", str(inc)]
+            if san == "Address":
+                flags += ["-fsanitize=address"]
+            proof = run([PGS_VERIFY, "-o", str(cert), str(kernel), "--", *flags])
+            assert proof.returncode == 0, proof.stderr
+            entry = json.loads(cert.read_text())["files"][str(kernel.resolve())]
+            for name in ("write_out", "length", "fused", "scalar", "signed_bound"):
+                assert entry["functions"][name]["status"] == "verified", (name, entry["functions"][name])
+            rejected[mode, san] = entry["functions"]
+            cc = [PGS_CC, "--pgs-strict", f"--pgs-cert={cert}", *flags, "-O2", str(kernel)]
+            obj = app.with_suffix(".o")
+            result = run([*cc, "-c", "-o", str(obj)])
+            assert result.returncode == 0, result.stderr
+            assert "__asan_poison_memory_region" in run(["nm", "-u", str(obj)]).stdout
+            result = run([*cc, str(driver), "-o", str(app)])
+            assert result.returncode == 0, result.stderr
+            apps[mode, san] = str(app)
+        failure = rejected[mode, san][row["Rejected"]]
+        assert failure["status"] == "unverified" and failure["reason"].startswith("untranslatable_requires:"), failure
+        index = ("Valid", "Invalid", "Extreme").index(state)
+        result = run([apps[mode, san], kind, str(index), str(int(san == "Default"))])
+        if not index:
+            assert result.returncode == 0, (row, result.stderr)
+        else:
+            message = "precondition-violation"
+            if kind == "Out":
+                message = "null-pointer" if index == 1 else "overlapping-buffers"
+            elif kind in ("Length", "Fused"):
+                message = "region-poisoned" if index == 1 else "offset overflow"
+            assert result.returncode and message in result.stderr, (row, result.stderr)
+    for index in ("3", "4"):
+        result = run([apps["Project", "Default"], "Out", index, "1"])
+        assert result.returncode and "region-poisoned" in result.stderr, result.stderr
+    print(f"[PASS] {len(rows)} contract combinations and poisoned output checks")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="pgs_soundness_") as td:
         td_path = Path(td)
+        check_contract_matrix(td_path)
         driver_bin = str(td_path / "soundness_driver")
         stats_json = str(td_path / "stats.json")
 
@@ -496,7 +607,7 @@ def main() -> int:
         sdiv_cert = td_path / "sdiv.cert.json"
         assert run([PGS_VERIFY, str(sdiv_c), "-o", str(sdiv_cert)]).returncode == 0
         sdiv_entry = json.loads(sdiv_cert.read_text())["files"][str(sdiv_c.resolve())]["functions"]["touch"]
-        assert sdiv_entry["status"] == "unverified" and "c2pulse_struct_layout_divergence" in sdiv_entry["reason"]
+        assert sdiv_entry["status"] == "unverified" and sdiv_entry["reason"] == "c2pulse_decl_divergence"
         print("[PASS] #ifdef C2PULSE struct layout divergence rejected")
 
         # 4p. Review regression #1 (P1): -MMD -MF generates dependency file with --pgs-cert!
@@ -615,7 +726,7 @@ def main() -> int:
         from pgs_cli import compute_tu_sha256
         f_sha = hashlib.sha256(float_c.read_bytes()).hexdigest()
         triple = run([PGS_CC, "-dumpmachine"]).stdout.strip()
-        pp_f = subprocess.run([PGS_CC, "-E", str(float_c.resolve())], capture_output=True)
+        pp_f = subprocess.run([PGS_CC, "-E", "-fsanitize=address,undefined", str(float_c.resolve())], capture_output=True)
         assert pp_f.returncode == 0, pp_f.stderr
         f_tu_sha = compute_tu_sha256(triple, [], pp_f.stdout)
         float_cert = td_path / "float.cert.json"

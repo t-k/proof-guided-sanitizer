@@ -1,0 +1,9 @@
+ContractKind	BoundaryState	IncludeMode	SanitizerMacro	Rejected
+Out	Valid	Project	Default	WrapLt
+Length	Extreme	Quote	Default	WrapLe
+Fused	Extreme	Project	Address	WrapNe
+Scalar	Extreme	Quote	Address	TypedOffset
+Signed	Extreme	Project	Default	TypedScalar
+Scalar	Extreme	Project	Default	sub_const_lt_reject
+Scalar	Extreme	Project	Default	add_const_ge_reject
+Signed	Extreme	Project	Default	signed_hex_unsigned_const_reject

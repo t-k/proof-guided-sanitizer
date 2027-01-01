@@ -47,11 +47,436 @@ def run(cmd):
 def compute_tu_sha256(src_path: Path, abi_flags=None, pp_flags=None) -> str:
     triple = run([PGS_CC, "-dumpmachine"]).stdout.strip()
     pp = subprocess.run(
-        [PGS_CC, "-E", *(pp_flags or []), *(abi_flags or []), str(src_path.resolve())],
+        [PGS_CC, "-E", "-fsanitize=address,undefined", *(pp_flags or []), *(abi_flags or []), str(src_path.resolve())],
         capture_output=True,
     )
     assert pp.returncode == 0, f"-E failed:\n{pp.stderr.decode('utf-8', errors='replace')}"
     return cli_compute_tu_sha256(triple, abi_flags or [], pp.stdout)
+
+
+def check_v08(root):
+    import copy
+    import operator
+    import pgs_cli as cli
+    import pgs_verify as pv
+    from unittest.mock import patch
+
+    flags = ["-D", "-fsanitize=ignored", "-fsanitize=address", "-fno-sanitize=undefined"]
+    assert cli.extract_sanitizer_pp_flags(flags) == flags[2:]
+    assert cli.rewrite_iquote_for_pal(["-Ia", "-iquoteb", "-D", "-iquotec", "-iquote", "d"]) == (
+        ["-I", "b", "-I", "d", "-Ia", "-D", "-iquotec"], True)
+    params = {"x": {"is_signed": True}, "y": {"is_signed": True}}
+    unsigned = {k: {"is_signed": False, "max_val": 255} for k in params}
+    for op in ("<", "<=", "!=", ">", ">=", "=="):
+        for expr in (f"x - y {op} 8", f"8 {pv.invert_op(op)} x - y"):
+            assert (pv._offset_comparison(expr, unsigned) is None) == (op in ("<", "<=", "!="))
+    for suffix in ("u", "U", "l", "L", "ULL"):
+        assert pv._offset_comparison(f"x + 8{suffix} >= y", unsigned) is None
+    operators = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge,
+                 "==": operator.eq, "!=": operator.ne}
+    mixed = {**unsigned, "y": {"is_signed": False, "max_val": 65535}}
+    for expr in ("x + 8 == y", "y == x + 8", "8 + x == y"):
+        assert pv._offset_comparison(expr, mixed) is None, expr
+    for expr in ("y + 8 == x", "x == y + 8"):
+        lhs, norm, rhs, delta = pv._offset_comparison(expr, mixed)
+        for y in range(65536):
+            # Equality determines the only possible 8-bit operand.
+            x = y + delta if lhs == "x" else y - delta
+            if 0 <= x <= 255:
+                assert norm == "==" and (y + 8) % 65536 == x
+    for op, compare in operators.items():
+        for sign, arithmetic in (("+", operator.add), ("-", operator.sub)):
+            for param in (False, True):
+                binary, scalar = (f"x {sign} y", "8") if param else (f"x {sign} 8", "y")
+                for swap in (False, True):
+                    expr = f"{scalar} {op} {binary}" if swap else f"{binary} {op} {scalar}"
+                    pred = pv._offset_comparison(expr, unsigned)
+                    direction = pv.invert_op(op) if swap else op
+                    allowed = ("<", "<=", "==") if sign == "+" else (">", ">=", "==")
+                    assert bool(pred) == (direction in allowed and not (param and sign == "+")), expr
+                    if not pred:
+                        continue
+                    lhs, norm, rhs, delta = pred
+                    for x in range(256):
+                        for y in range(256):
+                            a, b = (x, y) if lhs == "x" else (y, x)
+                            if operators[norm](a, b + delta):
+                                wrapped = arithmetic(x, y if param else 8) % 256
+                                assert operators[direction](wrapped, 8 if param else y), (expr, x, y)
+        for x, y in ((0, 0), (8, 0), (-1, 7), (7, 1), (2**64 - 1, 2**64 - 1)):
+            values = {"x": x, "y": y}
+            for left, right, a, b in (("x", "y - 8", x, y - 8), ("x", "y + 8", x, y + 8),
+                                       ("x - y", "8", x - y, 8), ("8 + x", "y", 8 + x, y)):
+                for l, r, expect in ((left, right, compare(a, b)), (right, left, compare(b, a))):
+                    lhs, norm, rhs, offset = pv._offset_comparison(f"{l} {op} {r}", params)
+                    assert operators[norm](values[lhs], values[rhs] + offset) == expect
+    assert pv._offset_comparison("i - 8 < n", {"i": unsigned["x"], "n": unsigned["y"]}) is None
+    assert pv._offset_comparison("x + 8 >= y", unsigned) is None
+    for literal in ("0x80000000", "UINT32_MAX", "UINT8_MAX", "020000000000", "0b1" + "0"*31):
+        assert pv._offset_comparison(f"x - y < {literal}", params) is None
+    assert not pv._is_supported_return_type("loop", {"loop": [{"type": {"qualType": "loop"}}]})
+    assert not pv._is_supported_return_type("T", {"T": [{"type": {"qualType": x}} for x in ("int", "char")]})
+    assert not pv._is_supported_return_type("int (*)(void)", {})
+    inc = root / "project"
+    inc.mkdir()
+    (root / "examples").mkdir()
+    (inc / "pal.h").write_text("""
+#ifdef C2PULSE
+#define __capture_args(...) __COUNTER__
+#define _requires(x) __attribute__((annotate("pal-requires")))
+#define _pure __attribute__((annotate("pal-pure")))
+#define _out __attribute__((annotate("pal-out")))
+#define _nullable __attribute__((annotate("pal-nullable")))
+#define _array __attribute__((annotate("pal-array")))
+#else
+#define _requires(x)
+#define _pure
+#define _out
+#define _nullable
+#define _array
+#endif
+""")
+    for prefix in ("-I", "-isystem", "-isystem-after", "-idirafter"):
+        assert not cli.pal_include_flags(str(root), [prefix, str(inc)])
+        assert not cli.pal_include_flags(str(root), [prefix + str(inc)])
+    (root / "examples/pal.h").write_text("#define FALLBACK 1\n")
+    other = root / "other"
+    other.mkdir()
+    for sources, flags in (([inc / "angle.c"], []), ([other / "angle.c"], ["-iquote", str(inc)]),
+                           ([inc / "x.c", other / "y.c"], [])):
+        for path in sources:
+            path.write_text('#include "pal.h"\n' if path.name == "x.c" else
+                            ('#include "pal.h"\n' if path.name == "y.c" else '#include <pal.h>\n') +
+                            '#ifndef FALLBACK\n#error missing fallback\n#endif\n')
+        check = run([pv.LLVM_CLANG, "-fsyntax-only", *flags, *cli.pal_include_flags(str(root), flags, sources),
+                     *map(str, sources)])
+        assert check.returncode == 0, check.stderr
+    assert cli.pal_include_flags(str(root), ["-D", "-I" + str(inc)])
+    (inc / "choice.h").write_text("#define VALUE 2\nenum Choice { PICK = 2 }; struct Layout { long x; };\n")
+    (root / "choice.h").write_text("#define VALUE 1\nenum Choice { PICK = 1 }; struct Layout { int x; };\n")
+    probe = root / "probe.c"
+    def inspect(flags=()):
+        with patch.object(pv, "run_pal_and_fstar", return_value=(True, "mock")):
+            return pv.verify_file(probe, [*flags, "-I", str(inc)], root, False, use_cache=False)["functions"]
+
+    probe.write_text("""#include "pal.h"
+#include <limits.h>
+#include <stdint.h>
+#include <stddef.h>
+void narrow(uint32_t n, uint64_t m) _requires(n + 8 == m) {}
+void reverse(uint32_t n, uint64_t m) _requires(m == n + 8) {}
+void wide(uint64_t n, uint32_t m) _requires(n + 8 == m) {}
+void same(size_t n, size_t m) _requires(n + 8 == m) {}
+void limits(int n, unsigned u, int64_t i, ptrdiff_t p)
+_requires(n >= INT_MIN && n <= INT_MAX && u <= UINT_MAX && i >= INT64_MIN && p >= PTRDIFF_MIN) {}
+void sizes(size_t n) _requires(n <= SIZE_MAX) {}
+#undef INT_MAX
+#define ALIAS 2147483647
+#define INT_MAX ALIAS
+#undef ALIAS
+#define ALIAS 5
+void alias_limit(int n) _requires(n < INT_MAX) {}
+#undef ALIAS
+#define ALIAS 2147483647
+""")
+    checked = inspect()
+    for name in ("narrow", "reverse"):
+        assert checked[name]["status"] == "unverified" and checked[name]["reason"].startswith("untranslatable_requires:"), checked[name]
+    for name in ("wide", "same", "limits"):
+        assert checked[name]["status"] == "verified", checked[name]
+    assert checked["sizes"]["status"] == "verified", checked["sizes"]
+    assert pv._limit_matches({"UINT_MAX": "(__INT_MAX__ * 2U + 1U)", "__INT_MAX__": "2147483647"}, "UINT_MAX")
+    for value in (None, "INT_MAX", "UNKNOWN", "2147483647 / 1", "2147483647 | 0"):
+        assert not pv._limit_matches({"INT_MAX": "ALIAS", "ALIAS": value}, "INT_MAX")
+    assert checked["alias_limit"]["reason"] == "redefined_std_int_limit:INT_MAX", checked["alias_limit"]
+
+    tagged = "struct foo { char buf[32]; };"
+    anonymous = "typedef struct { int x; } foo;"
+    for first, second in ((tagged, anonymous), (anonymous, tagged)):
+        probe.write_text(f'#include "pal.h"\n{first}\n{second}\nstruct foo big; foo small;\nvoid tagged(struct foo * _out p) {{}}\n')
+        entry = inspect()["tagged"]
+        assert entry["status"] == "verified" and entry["regions"][0]["elem_size"] == 32, entry
+
+    probe.write_text("""#include "pal.h"
+#if MODE
+#define VALUE 1
+#else
+#define VALUE 2
+#endif
+int mode(int n) _requires(n > 0) { return VALUE; }
+""")
+    entry = inspect(["-DMODE=PALOW"])["mode"]
+    assert entry["status"] == "unverified" and entry["reason"] == "palow_preprocessor_divergence", entry
+    helper = "static inline int __pgs_helper(void) { return 1; }"
+    target = "int target(int n) _requires(n > 0) { return n; }"
+    expected = pv.extract_pp_function_bodies(target, {"target"}, True)
+    for prefix in (helper, "extern int unrelated;", helper + "extern int unrelated;"):
+        assert pv.extract_pp_function_bodies(prefix + target, {"target"}, True) == expected
+    probe.write_text('#include "pal.h"\n#ifdef PALOW\n' + helper + '\n#else\n' +
+                     helper.replace("1", "2") + '\n#endif\n' + target)
+    assert inspect()["target"]["status"] == "verified"
+
+    probe.write_text("""
+#include "pal.h"
+enum { FIRST, SECOND } direct(void) _pure { return FIRST; }
+struct Buf { int *buf; };
+void out_buf(struct Buf * _out s, unsigned n) _requires(s->buf._length >= n) { s->buf = 0; }
+void chars(char n, char cap) _requires(n + 1 <= cap) {}
+""" + "".join(f"void reject{i}(unsigned i, unsigned lo, unsigned cap, int n) _requires({expr}) {{}}\n"
+              for i, expr in enumerate(("i - lo < 8", "i - lo <= 8", "i - lo != 8", "i - 1u < cap",
+                                        "n < 8u", "8U > n", "i + 8u >= cap", "n < UINT8_MAX", "0x80000000 > n"))))
+    assert inspect(["-funsigned-char"])["chars"]["scalar_preconds"][0]["signed"] is False
+    checked = inspect(["-fno-signed-char"])
+    assert checked["direct"]["status"] == "verified", checked
+    assert checked["out_buf"]["reason"] == "out_struct_with_member_region:s", checked
+    pred = checked["chars"]["scalar_preconds"][0]
+    assert pred["op"] == "ule" and pred["signed"] is False
+    for i in range(9):
+        assert checked[f"reject{i}"]["reason"].startswith("untranslatable_requires:"), checked
+
+    probe.write_text('#include "pal.h"\n#line 1 "generated.y"\nint generated(int n) _requires(n > 0) { return n; }\n')
+    assert inspect()["generated"]["status"] == "verified"
+    with patch.dict(os.environ, {"PAL_ROOT": str(root)}):
+        result = run([PGS_CC, "-E", "--", str(inc / "angle.c")])
+        assert result.returncode == 0, result.stderr
+    probe.write_text('#include "pal.h"\n#include <stdbool.h>\nbool truth(int n) _requires(n > 0) { return n > 0; }\n')
+    assert inspect(["-std=c23"])["truth"]["status"] == "verified"
+    probe.write_text("""#include "pal.h"
+#ifdef PALOW
+#define ANSWER 2
+#else
+#define ANSWER 1
+#endif
+int branch(int n) _requires(n > 0) { return ANSWER; }
+#undef INT_MAX
+#define INT_MAX 5
+int limited(int n) _requires(n < INT_MAX) { return n; }
+""")
+    checked = inspect()
+    assert checked["branch"]["reason"] == "palow_preprocessor_divergence", checked
+    assert checked["limited"]["reason"] == "redefined_std_int_limit:INT_MAX", checked
+    for folder, threshold in ((inc, 1), (root, 8)):
+        (folder / "threshold.h").write_text(
+            f"static inline int threshold(int n) _requires(n >= {threshold}) {{ return n; }}\n")
+    probe.write_text('#include "pal.h"\n#include <threshold.h>\nint call(int n) { return threshold(n); }\n')
+    with patch.object(pv, "run_pal_and_fstar", return_value=(True, "mock")):
+        entry = pv.verify_file(probe, ["-I", str(root), "-iquote", str(inc)], root, False,
+                               verify_headers=[root], use_cache=False)
+    assert entry["functions"]["threshold"]["reason"] == "iquote_preprocessor_divergence", entry
+
+    for quote in (False, True):
+        (inc / "size.h").write_text("#define RZ 8\n#define ATTR _nullable\n")
+        (root / "size.h").write_text("#define RZ 1\n#define ATTR _out\n")
+        probe.write_text('#include "pal.h"\n' + ('#include <size.h>\n' if quote else """
+#if __has_feature(address_sanitizer)
+#define RZ 8
+#else
+#define RZ 1
+#endif
+#define ATTR _out
+""") + """
+static const unsigned IDX = RZ;
+struct S { char rz[RZ]; };
+typedef char Bytes[RZ];
+typedef struct { char buf[7]; char rz[RZ]; } T;
+#if RZ == 8
+enum __attribute__((packed)) E { SIZE_VALUE = 1 };
+#else
+enum E { SIZE_VALUE = 1 };
+#endif
+int anon(int *p) _requires(p._length >= 1) { return p[sizeof(T) - 1]; }
+int tagged(int *p) _requires(p._length >= 1) { return p[sizeof(enum E)]; }
+int idx(int *p) _requires(p._length >= 1) { return p[IDX]; }
+int size(int *p) _requires(p._length >= 1) { return p[sizeof(struct S) - 1]; }
+int alias(int *p) _requires(p._length >= 1) { return p[sizeof(Bytes) - 1]; }
+void attr(int * ATTR p) { *p = 1; }
+""")
+        checked = inspect(["-I", str(root), "-iquote", str(inc)] if quote else [])
+        for name in ("anon", "tagged", "idx", "size", "alias", "attr") if quote else ("anon", "tagged", "idx", "size", "alias"):
+            assert checked[name]["status"] == "unverified", checked
+            if quote:
+                assert checked[name]["reason"] == "iquote_preprocessor_divergence", checked
+            elif name != "alias":
+                assert checked[name]["reason"] == "c2pulse_decl_divergence", checked
+    header = inc / "pal.h"
+    original = header.read_text()
+    header.write_text(original.replace('"pal-requires"', '"pal-requires", __capture_args((x) && 0)'))
+    probe.write_text('#include "pal.h"\nunsigned cached(unsigned n) _requires(n >= 8) { return n; }\n')
+    assert inspect()["cached"]["reason"] == "tampered_pal_requires_macro"
+    header.write_text(original.replace("__COUNTER__", "7"))
+    assert inspect()["cached"]["reason"] == "tampered_pal_requires_macro"
+    header.write_text(original)
+    real_run = subprocess.run
+    def fake_tools(cmd, **kwargs):
+        if cmd[0] == pv.PAL_BIN and "--portable" in cmd:
+            (Path(cmd[-1]) / "Func_cached.fst").write_text("module Func_cached")
+        elif cmd[0] != pv.FSTAR_BIN or "--report_assumes" not in cmd:
+            return real_run(cmd, **kwargs)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with patch.object(subprocess, "run", side_effect=fake_tools):
+        for bound, detail in ((8, "verified"), (8, "cached"), (0, "verified")):
+            probe.write_text(probe.read_text().replace(">= 8", f">= {bound}"))
+            result = pv.verify_file(probe, ["-I", str(inc)], root, False, use_cache=True)
+            assert result["functions"]["cached"]["verification_detail"] == detail, result
+        header.write_text(original + "// changed header\n")
+        result = pv.verify_file(probe, ["-I", str(inc)], root, False, use_cache=True)
+        assert result["functions"]["cached"]["verification_detail"] == "verified", result
+
+    def change_header(*args, **kwargs):
+        header.write_text(original + "// another comment\n")
+        return True, "mock"
+
+    with patch.object(pv, "run_pal_and_fstar", side_effect=change_header):
+        result = pv.verify_file(probe, ["-I", str(inc)], root, False, use_cache=False)
+        assert result["functions"]["cached"]["reason"] == "tu_toctou_drift", result
+    header.write_text(original)
+
+    probe.write_text("int san(void) { return __has_feature(address_sanitizer); }\n")
+    cert_path = root / "san.json"
+    san = ["-I", str(inc), "-fno-sanitize=undefined"]
+    result = run([PGS_VERIFY, "-o", str(cert_path), str(probe), "--", *san])
+    assert result.returncode == 0, result.stderr
+    snapshot = json.loads(cert_path.read_text())["files"][str(probe.resolve())]
+    assert snapshot["san_flags"] == ["-fsanitize=address,undefined", "-fno-sanitize=undefined"]
+    assert snapshot["tu_sha256"] == compute_tu_sha256(probe, pp_flags=san)
+    result = run([PGS_CC, "--pgs-strict", f"--pgs-cert={cert_path}", *san, "-c", str(probe),
+                  "-o", str(root / "san.o")])
+    assert result.returncode == 0, result.stderr
+
+    src = root / "contract.c"
+    lengths = ["p._length - n >= 2", "2 <= p._length - n", "p._length - 2 >= n",
+               "n < p._length - 1", "p._length == n + 2", "2 + n <= p._length",
+               "p._length > 1 + n", "n + 2 <= p._length"]
+    scalars = ["n <= cap - 8", "cap - n >= 8", "8 <= cap - n", "n + 8 <= cap",
+               "8 + n <= cap", "cap - 8 >= n", "cap >= n + 8"]
+    src.write_text("""
+#include "pal.h"
+#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
+extern void __asan_poison_memory_region(const volatile void *, __SIZE_TYPE__);
+void poison_block(void *p) { __asan_poison_memory_region(p, 8); }
+#endif
+#include <choice.h>
+enum E { E0 };
+typedef enum { A0 } Anon;
+typedef unsigned Word;
+typedef struct S { int x; } S;
+typedef union U { int x; } U;
+enum E named(unsigned n) _requires(n > 0) { return E0; }
+Anon anon(unsigned n) _requires(n > 0) { return A0; }
+Word word(unsigned n) _requires(n > 0) { return n; }
+S bad_s(unsigned n) _requires(n > 0) { return (S){0}; }
+U bad_u(unsigned n) _requires(n > 0) { return (U){0}; }
+void output(int * _out p) { *p = 1; }
+void optional(int * _out _nullable p) { if (p) *p = 1; }
+void record(struct S * _out p) { p->x = 1; }
+void unsupported(int *p __attribute__((annotate("pal-consumes")))) _requires(p._length >= 1) {}
+void bad_const(const int * _out p) {}
+void bad_scalar(int _out p) {}
+void bad_signed(int *p, int n) _requires(p._length - n >= 2) {}
+void bad_mix(int n, unsigned cap) _requires(n + 8 <= cap) {}
+void bad_limit(int *p, unsigned n) _requires(p._length - n > 9223372036854775807) {}
+int shadow_enum(unsigned n) _requires(n > 0) { return PICK; }
+void shadow_layout(struct Layout * _out p) { p->x = 1; }
+void zero(int *p, unsigned n) _requires(p._length - n >= 0) {}
+int shadow(unsigned n) _requires(n > 0) { return VALUE; }
+int feature(unsigned n) _requires(n > 0) {
+#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
+return 1;
+#else
+return 2;
+#endif
+}
+""" + "".join(f"void len{i}(int * _out _array p, unsigned n) _requires({expr}) {{}}\n"
+              for i, expr in enumerate(lengths)) +
+        "".join(f"void cmp{i}(unsigned n, unsigned cap) _requires({expr}) {{}}\n"
+                for i, expr in enumerate(scalars)))
+    with patch.object(pv, "run_pal_and_fstar", return_value=(True, "mock")):
+        entry = pv.verify_file(src, ["-I", str(root), "-iquote", str(inc)], root, False, use_cache=False)
+    funcs = entry["functions"]
+    for name in ("named", "anon", "word", "output"):
+        assert funcs[name]["status"] == "verified", (name, funcs[name])
+    assert funcs["output"]["regions"][0]["is_write"]
+    assert funcs["optional"]["regions"][0]["allow_null"]
+    assert funcs["record"]["regions"][0]["is_write"]
+    assert funcs["unsupported"]["status"] == "unverified", funcs["unsupported"]
+    guarded = root / "guarded.c"
+    guarded.write_text("""
+#include "pal.h"
+#if 1
+_requires(n > 0)
+#endif
+unsigned guarded(unsigned n) { return n; }
+""")
+    with patch.object(pv, "run_pal_and_fstar", return_value=(True, "mock")):
+        rejected = pv.verify_file(guarded, ["-I", str(inc)], root, False, use_cache=False,
+                                  use_pulse_equiv=True)["functions"]["guarded"]
+    assert rejected["reason"] == "signature_preprocessor_conditional", rejected
+    for name in ("bad_s", "bad_u", "bad_const", "bad_scalar", "bad_signed", "bad_mix", "bad_limit", "feature", "shadow"):
+        assert funcs[name]["status"] == "unverified", (name, funcs[name])
+    assert "iquote_preprocessor_divergence" in str(funcs["shadow"])
+    assert "iquote_preprocessor_divergence" in str(funcs["shadow_enum"]), funcs["shadow_enum"]
+    assert funcs["shadow_layout"]["status"] == "unverified", funcs["shadow_layout"]
+    assert funcs["zero"]["regions"][0]["len_kind"] == "param"
+    assert "out_annotation_on_const_ptr" in str(funcs["bad_const"])
+    for i in range(len(lengths)):
+        region = funcs[f"len{i}"]["regions"][0]
+        assert (region["len_kind"], region["len_param"], region["len_const"]) == ("param_plus_const", 1, 2)
+    for i in range(len(scalars)):
+        pred = funcs[f"cmp{i}"]["scalar_preconds"][0]
+        assert pred["rhs_kind"] == "param_offset" and not pred["signed"]
+        for n, cap in ((0, 0), (0, 8), (3, 10), (3, 12)):
+            args = (n, cap)
+            a, b = args[pred["lhs_param"]], args[pred["rhs_param"]] + pred["rhs_offset"]
+            assert {"ule": a <= b, "uge": a >= b}[pred["op"]] == (n <= cap - 8)
+
+    cert = root / "offset.json"
+    obj = root / "offset.o"
+    cc = [PGS_CC, "--pgs-strict", f"--pgs-cert={cert}", "-I", str(root), "-iquote", str(inc),
+          "-c", str(src), "-o", str(obj)]
+
+    def compile_entry(file_entry):
+        cert.write_text(json.dumps({"schema_version": 4, "files": {str(src.resolve()): file_entry}}))
+        return run(cc)
+
+    result = compile_entry(entry)
+    assert result.returncode == 0, result.stderr
+    assert "__asan_poison_memory_region" in run(["nm", "-u", str(obj)]).stdout
+    assert entry["tu_sha256"] == compute_tu_sha256(src, pp_flags=entry["pp_flags"])
+    for key, values in {
+        "len_param": [None, -1, 2**32 + 1, 0, 2],
+        "len_const": [None, -1, "2"],
+        "rhs_param": [None, -1, 2**32, 2],
+        "rhs_offset": [None, "8", -(2**63)],
+        "signed": [None, 0, True],
+        "lhs_param": [2**32],
+        "op": ["unknown"],
+    }.items():
+        for value in values:
+            changed = copy.deepcopy(entry)
+            functions = changed["functions"]
+            descriptor = (functions["len0"]["regions"] if key.startswith("len_")
+                          else functions["cmp0"]["scalar_preconds"])[0]
+            if value is None:
+                descriptor.pop(key)
+            else:
+                descriptor[key] = value
+            result = compile_entry(changed)
+            assert result.returncode and ("malformed function certificate" in result.stderr
+                                          or "certificate validation failed" in result.stderr), (key, value, result.stderr)
+    auto = root / "auto.c"
+    auto.write_text("""
+#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
+extern void __asan_unpoison_memory_region(const volatile void *, __SIZE_TYPE__);
+void restore(void *p) { __asan_unpoison_memory_region(p, 8); }
+#endif
+int ubsan(void) { return __has_feature(undefined_behavior_sanitizer); }
+""")
+    result = run([PGS_CC, "--pgs-auto-verify", "--pgs-strict", "-fsanitize=address,undefined",
+                  "-fno-sanitize=undefined", "-c", str(auto), "-o", str(obj)])
+    assert result.returncode == 0, result.stderr
+    assert "__asan_unpoison_memory_region" in run(["nm", "-u", str(obj)]).stdout
+    print("[PASS] sanitizer snapshot, shadowing, offset normalization and malformed certificates")
 
 
 def main() -> int:
@@ -64,6 +489,7 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="pgs_ci_") as td:
         td_path = Path(td)
+        check_v08(td_path)
         kern_c = td_path / "ci_kernels.c"
         kern_c.write_text(
             "#include <stddef.h>\n"
@@ -650,6 +1076,10 @@ def main() -> int:
         )
         r_abi_ok = run([PGS_CC, f"--pgs-cert={abi_cert}", "--pgs-strict", "-funsigned-char", "-fsigned-char", "-c", str(abi_c), "-o", str(werr_dir / "abi_ok.o")])
         assert r_abi_ok.returncode == 0, f"Matching ABI flag order failed:\n{r_abi_ok.stderr}"
+        assert split_clang_flags(["-fno-signed-char"])[2] == ["-fno-signed-char"]
+        assert compute_tu_sha256(abi_c, ["-fno-signed-char"]) != compute_tu_sha256(abi_c)
+        assert run([PGS_CC, f"--pgs-cert={abi_cert}", "--pgs-strict", "-fno-signed-char",
+                    "-c", str(abi_c), "-o", str(werr_dir / "abi_no.o")]).returncode != 0
         r_abi_rev = run([PGS_CC, f"--pgs-cert={abi_cert}", "--pgs-strict", "-fsigned-char", "-funsigned-char", "-c", str(abi_c), "-o", str(werr_dir / "abi_rev.o")])
         assert r_abi_rev.returncode != 0 and "TU SHA-256 mismatch" in r_abi_rev.stderr, (
             f"Expected TU SHA-256 mismatch on reversed ABI flag order, got rc={r_abi_rev.returncode}:\n{r_abi_rev.stderr}"
@@ -1420,7 +1850,7 @@ def main() -> int:
         (hdr_base / "pal_stub.h").write_text(
             "#pragma once\n"
             "#ifdef C2PULSE\n"
-            "#define _requires(x) __attribute__((annotate(\"pal-requires:\" #x)))\n"
+            "#define _requires(x) __attribute__((annotate(\"pal-requires\")))\n"
             "#define _array\n"
             "#else\n"
             "#define _requires(x)\n"
@@ -1551,6 +1981,7 @@ def main() -> int:
                         fns["hdr_typedef_c2p"],
                     )
                     assert fns["hdr_nested_struct_c2p"]["status"] == "unverified" and fns["hdr_nested_struct_c2p"]["reason"] in (
+                        "c2pulse_decl_divergence",
                         "c2pulse_struct_layout_divergence:HdrOuter",
                         "c2pulse_ast_divergence",
                     ), (
@@ -1905,7 +2336,7 @@ def main() -> int:
             "void fn_null_meta(BufS *s, _nullable const Meta *m) _requires(s->buf._length >= m->len) _ensures(1) { (void)s; (void)m; }\n"
             "void fn_oct_lin(_array uint8_t *dst, size_t n) _requires(dst._length >= 010 * n) _ensures(1) { (void)dst; (void)n; }\n"
             "void fn_bad_oct(_array uint8_t *dst, size_t n) _requires(dst._length >= 08 * n) _ensures(1) { (void)dst; (void)n; }\n"
-            "size_t fn_size_max(size_t n) _requires(n <= SIZE_MAX) _ensures(1) { return n; }\n"
+            "size_t fn_size_max(size_t n) _requires(n < SIZE_MAX) _ensures(1) { return n; }\n"
             "typedef struct BigRet { uint64_t a, b, c, d; } BigRet;\n"
             "BigRet fn_big_ret(uint64_t x) _ensures(1) { BigRet r = {x, x, x, x}; return r; }\n"
             'int32_t fn_comment_ann(int32_t x __attribute__((annotate(/* "pal-nullable" */ "pal-refine")))) _ensures(1) { return x; }\n',
@@ -2038,6 +2469,10 @@ def main() -> int:
                     tu_lines.append(f"int32_t {fn}({macro} int32_t x) _ensures(1) {{ return x; }}\n")
                 elif tshape == "Pointer":
                     extra_req = "_requires(p._length >= 1)" if ann_k == "array" else ""
+                    if ann_k == "out":
+                        tu_lines.append(f"int32_t {fn}(_out int32_t *p) {{ *p = 1; return 1; }}\n")
+                        expected_verified_rows.add(fn)
+                        continue
                     tu_lines.append(f"int32_t {fn}({macro} const int32_t *p) {extra_req} _ensures(1) {{ return p ? *p : 0; }}\n")
                     if ann_k in ("array", "nullable", "mutable"):
                         expected_verified_rows.add(fn)

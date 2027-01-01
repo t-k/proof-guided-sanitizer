@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2027-01-01
+
+### Fixed
+- **Preserve ASan/UBSan feature macros during `.i` snapshotting (`tools/pgs_cli.py`, `tools/pgs_cc.py`, `tools/pgs_verify.py`)**:
+  - `pgs-cc` and `pgs-verify` now share `effective_sanitizer_pp_flags` (defaulting to `-fsanitize=address,undefined` when no `-fsanitize=` is supplied, including when `-fno-sanitize=...` is passed alone) and pass those flags to build-side `clang -E` preprocessing.
+  - `__has_feature(address_sanitizer)` and `__SANITIZE_ADDRESS__` now match standard ASan builds so manual ASan region poisoning (`__asan_poison_memory_region` / `__asan_unpoison_memory_region`) is preserved in non-PAL functions while `tu_sha256` stays consistent.
+  - PAL-verified functions that themselves diverge under ASan macros (including via referenced `static const` `VarDecl`s, named/anonymous `RecordDecl`s, `TypedefDecl`s, or `EnumDecl`s) fail closed as `unverified`.
+- **Project-bundled `pal.h` precedence & safe `-iquote` PAL verification (`tools/pgs_cli.py`, `tools/pgs_cc.py`, `tools/pgs_verify.py`)**:
+  - `$PAL_ROOT/examples` is now placed after user include paths (and before `--` when present) and omitted when a user `-I` / `-isystem` / `-idirafter` directory already provides `pal.h`, preventing `__pal_c_assert` double-include conflicts while preserving `#include <pal.h>` and multi-TU fallback.
+  - `pgs-verify` now accepts `-iquote` flags for PAL verification by forwarding them as prioritized `-I` paths to `pal` while cross-checking `decl_file`, raw `_requires(...)` expressions, unstripped tokens, PAL-stripped ASTs, and declaration closures (plus `-DPALOW`) to fail closed on any `<...>` shadowing or divergence.
+- **Verification cache, ABI, and macro-integrity hardening (`tools/pgs_cli.py`, `tools/pgs_verify.py`)**:
+  - Bound `run_pal_and_fstar` cache keys and post-verification TOCTOU checks to the SHA-256 of the real opened source and included files (via Clang dependency probing, immune to `#line` logical names), so contract edits on the same line always invalidate stale cache entries.
+  - Added `-fno-signed-char` and `-fno-unsigned-char` to `ABI_FLAG_PREFIXES` and resolved plain `char` signedness from the target/ABI (`__CHAR_UNSIGNED__`) instead of assuming signed `char`.
+  - Validated `_requires` and `__capture_args` macros under `-DC2PULSE`, evaluated `STD_INT_LIMITS` macros at function use-site via point-in-time macro expansion, isolated tagged `struct` vs anonymous `typedef struct` record layouts, and preserved `-std=c23` `bool` normalization.
+
+### Added
+- **Expanded PAL contract support (`tools/pgs_verify.py`, `pass/PgsPass.cpp`)**:
+  - **C `enum` and scalar `typedef` return types**: Named enums, anonymous `typedef enum`, direct anonymous enums, and scalar typedefs are now accepted as return types (struct/union value returns remain fail-closed).
+  - **`_out` (`pal-out`) pointer parameters**: Accepted as writable (`is_write=True`) output pointers with full boundary, alignment, and pairwise disjointness checks; rejected on non-pointer scalars, `const` pointees without `_mutable`, and struct parameters referenced in `member_regions`.
+  - **Subtraction/addition length constraints (`len_kind: "param_plus_const"`)**: Supports `p._length - at >= c`, `p._length - c >= at`, `p._length >= at + c`, and symmetric forms for unsigned `at`; `PgsPass` checks `uadd.with.overflow` and traps via `__pgs_report_precond_violation` on overflow (both fused and non-fused paths).
+  - **Subtraction/addition scalar preconditions (`rhs_kind: "param_offset"`)**: Supports linear 2-parameter + untyped-constant comparisons (e.g., `off <= cap - 8`, `cap - off >= 8`, `off + 8 <= cap`) evaluated in signed 128-bit integer arithmetic in `PgsPass`. Enforces PAL's unsigned modular-arithmetic safety rules (rejecting wrapping-unsafe unsigned `<`/`<=`/`!=` subtraction, `>`/`>=`/`!=` addition, narrower-width unsigned addition `==`, typed literal suffixes, and unsigned-typed hex/octal/limit constants compared against signed parameters).
+  - Bumped `VERIFIER_RULES_VERSION` to `pgs-verify-v4.2` and `PassPlugin` version to `0.8.0` (`schema_version: 4` remains backward-compatible; older `PgsPass` builds fail closed on new `len_kind`/`rhs_kind`).
+- **PICT & regression coverage**:
+  - Added PICT 2-way model `models/pgs_contracts_v08.pict` / `models/pgs_contracts_v08.seed.tsv` (40 rows, 147 pairs, 8 required cases) registered in `Makefile`, plus portable, soundness, and real PAL+F* tests in `tests/test_ci_portable.py`, `tests/test_soundness.py`, and `tests/test_real_proof_ci.py`.
+
 ## [0.7.1] - 2026-12-25
 
 ### Fixed
