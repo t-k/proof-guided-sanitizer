@@ -2990,13 +2990,16 @@ def _limit_matches(macros: Optional[Dict[str, Optional[str]]], token: str) -> bo
     identifier = re.compile(r"\b[A-Za-z_]\w*\b")
 
     def constructor(match):
-        definition = macros.get(match[1]) or ""
-        if not re.fullmatch(r"\((\w+)\)\s*\(\s*\1\s*##\s*[uUlL]+\s*\)", definition):
+        definition = (macros.get(match[1]) or "").strip()
+        if not re.fullmatch(
+            r"\(\s*(\w+)\s*\)\s*(?:\(\s*\1\s*(?:##\s*[uUlL]+)?\s*\)|\1\s*(?:##\s*[uUlL]+)?)",
+            definition,
+        ):
             return match[0]
         return match[2]
 
     for _ in range(16):
-        expr = re.sub(r"\b(\w+_C)\s*\(\s*([0-9]+)\s*\)", constructor, expr)
+        expr = re.sub(r"\b(\w+_C)\s*\(\s*(0[xX][0-9a-fA-F]+|[0-9]+)\s*\)", constructor, expr)
         if expr in seen:
             return False
         seen.add(expr)
